@@ -345,8 +345,6 @@ A new section before the pull loop's:
     }
   }
 
-  // /work refuses a VM with a 409 until the function has recorded its launch, which it does
-  // once RunMicrovm returns, as /run answers.
   #launching(err) {
     return err.status === 409 && this.now() - this.#answeredAt < LAUNCH_RECORD_WINDOW_MS;
   }
