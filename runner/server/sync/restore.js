@@ -3,7 +3,9 @@ import path from "node:path";
 // Which stored files a restore fetches and which it prunes: cc-data's superseded store
 // versions, temp files and finished downloads' segments, which a sync tick uploaded and cc-data
 // never reads again, judged per dataset folder against its manifest. Anything else, or a
-// folder whose manifest cannot be trusted, is fetched as it is.
+// folder whose manifest cannot be trusted, is fetched as it is. The manifest is the package's
+// to write, so a crafted one can only make a restore prune its own folder's files that match
+// these name patterns; every path pruned comes from the backend's own listing.
 
 // <portal>/datasets/<name>/ under CC_DATA_ROOT, which package-env.js puts at cc-data/.
 const DATASET_MANIFEST = /^cc-data\/[^/]+\/datasets\/[^/]+\/manifest\.json$/;
@@ -24,6 +26,8 @@ function refusal(manifest, files) {
   if (!isObject(manifest)) return "the manifest is not a JSON object";
   if ((manifest.version ?? 0) > MANIFEST_VERSION) return `the manifest is version ${manifest.version}`;
   if (!isObject(manifest.stores) || !isObject(manifest.membership)) return "the manifest has no stores or membership";
+  // A flush uploads in sorted path order, so one cut short can leave manifest.json naming a
+  // store file sorted after it that never reached the prefix.
   const missing = [...Object.values(manifest.stores), ...Object.values(manifest.membership)]
     .map((entry) => entry?.file)
     .filter((file) => typeof file !== "string" || !files.has(file));
@@ -43,7 +47,8 @@ function named(manifest) {
 }
 
 // Whether each download key's segments are finished: complete, with no entry still under way
-// (cc-data marks an entry incomplete before its first segment page).
+// (cc-data marks an entry incomplete before its first segment page). A segment pruned while a
+// later flush had uploaded it but not the manifest only makes cc-data restart that download.
 function finishedSegments(manifest) {
   const state = new Map();
   for (const d of Array.isArray(manifest.downloads) ? manifest.downloads : []) {

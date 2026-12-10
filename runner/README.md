@@ -14,6 +14,12 @@ The per-VM configuration arrives in `runHookPayload` at `/run`; each `/work` ans
 | `IDLE_POLL_MS` | 30000 | How often it asks meanwhile |
 | `PACKAGE_UID` | 1000 | The package user, which the image creates first |
 
+## Restoring a researcher's data
+
+`/run` answers once the VM has signed in and holds its credentials; the researcher's prefix is restored after it, so it is not bound by the hook's 60 seconds, and the VM stays `starting`, refusing `/suspend` and `/terminate`, until that is done. A restore that fails or passes `RESTORE_DEADLINE_MS` (15 minutes, about 70 GB at the 80 MB/s seen in production) leaves the VM and the runner document `failed`, fails every queued run it can write with the same reason, and asks `/idle` to be suspended; it flushes nothing, since the tree holds a partial restore.
+
+Inside each cc-data dataset folder (`cc-data/<portal>/datasets/<name>/`), the restore skips the files the folder's manifest no longer uses (superseded `.vN.jsonl` store versions, temp files, and the segments of finished downloads) and then deletes them from the prefix, within the same deadline; a delete that fails is logged as `restore.pruned` and retried at the next start. The bucket is versioned, so a pruned file can be recovered from its noncurrent version for 180 days (`cloudformation/README.md`). Nothing outside a dataset folder is skipped or deleted, nothing is pruned for a researcher who never starts a VM again, and noncurrent versions are left to the bucket's lifecycle.
+
 ## Tests
 
 `npm test` on Node 24 or later, which `.github/workflows/runner.yml` runs on every push touching `runner/` or `fixtures/`. `test/firestore.emulator.test.js` is skipped unless both `FIRESTORE_EMULATOR_HOST` and `FIREBASE_AUTH_EMULATOR_HOST` are set; `make test-emulator` runs the whole `npm test` with it enabled, against the Firestore and Auth emulators, and CI's `emulator` job runs that file against them. No security rules are loaded, so the emulator accepts every read and write: the suite checks the writes' shape, real server timestamps and the conditional write's transaction, not that report-service's rules accept them.
