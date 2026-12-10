@@ -60,7 +60,7 @@ test("installCredential installs the report-service token and nothing else", asy
 // ---- runPackage ----------------------------------------------------------------
 
 const runArgs = (dir, outputDir, over = {}) => ({
-  manifest: { name: "x", version: "1.0.0", entrypoint: "run.py", dir }, paths: { outputDir }, env: {}, uid: 1000, ...over
+  manifest: { name: "x", version: "1.0.0", entrypoint: "run.py", dir }, paths: { outputDir, home: path.join(dir, "home") }, env: {}, uid: 1000, ...over
 });
 
 async function withPackageDir(fn) {
@@ -93,6 +93,7 @@ test("runPackage runs the entrypoint as the package uid with only the named envi
     assert.ok(call.args.includes("netns") && call.args.includes("package"));
     assert.ok(call.args.includes("--reuid=1000") && call.args.includes("--no-new-privs"));
     assert.deepEqual(Object.keys(call.options.env).sort(), ["CC_DATA_LOCAL", "HOME", "HTTPS_PROXY", "https_proxy"]);
+    assert.equal(call.options.cwd, path.join(dir, "home"), "the package's own HOME, not its root-owned code directory");
     assert.equal(call.options.signal, signal, "the runner's bound ends the process");
     assert.equal(call.options.timeout, undefined, "no bound of its own, which would count time the VM was suspended");
     assert.equal(call.options.killSignal, "SIGKILL", "a package that traps SIGTERM still ends at its bound");

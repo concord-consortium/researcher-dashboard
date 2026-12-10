@@ -130,7 +130,10 @@ export function makeSteps({ login = ccDataLogin } = {}) {
           command: interpreter,
           args,
           env,
-          cwd: manifest.dir,
+          // The package's own HOME, because its code directory is root's and a tool
+          // that writes beside its working directory needs it writable: DuckDB spills a
+          // query past its memory limit to `.tmp` there.
+          cwd: paths.home,
           signal,
           proxyUrl,
           ...(exec ? { exec } : {})
