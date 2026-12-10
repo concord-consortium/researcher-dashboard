@@ -8,6 +8,7 @@ const KNOWN: { match: RegExp; plain: string; detail: boolean }[] = [
   { match: /^The machine running it stopped before the run finished/, plain: "The run stopped before it finished.", detail: false },
   { match: /^The machine for this run stopped before the run could start; run it again\.$/, plain: "The run could not start.", detail: false },
   { match: /^The machine for this run stopped before the run could start/, plain: "The run could not start.", detail: true },
+  { match: /^The machine could not restore your saved data/, plain: "The run could not start.", detail: true },
   { match: /^No VM took this package before/, plain: "This run did not start in time.", detail: false },
   { match: /^analysis exceeded \d+ms/, plain: "The run took too long and was stopped.", detail: false },
   { match: /^cc-data login exited/, plain: "The run could not sign in to read the class's data.", detail: true },

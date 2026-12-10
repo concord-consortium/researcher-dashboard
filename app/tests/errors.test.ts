@@ -8,11 +8,15 @@ describe("plainError", () => {
       .toEqual({ plain: "The run stopped before it finished.", detail: null });
     expect(plainError("The machine for this run stopped before the run could start; run it again."))
       .toEqual({ plain: "The run could not start.", detail: null });
-    expect(plainError("The machine for this run stopped before the run could start; run it again. Saved data could not be restored: ran out of time."))
+    expect(plainError("The machine for this run stopped before the run could start; run it again. The machine could not restore your saved data within 15 minutes."))
       .toEqual({
         plain: "The run could not start.",
-        detail: "The machine for this run stopped before the run could start; run it again. Saved data could not be restored: ran out of time."
+        detail: "The machine for this run stopped before the run could start; run it again. The machine could not restore your saved data within 15 minutes."
       });
+    expect(plainError("The machine could not restore your saved data within 15 minutes."))
+      .toEqual({ plain: "The run could not start.", detail: "The machine could not restore your saved data within 15 minutes." });
+    expect(plainError("The machine could not restore your saved data: S3 GetObject failed"))
+      .toEqual({ plain: "The run could not start.", detail: "The machine could not restore your saved data: S3 GetObject failed" });
     expect(plainError("No VM took this package before its VM's life ended; run it again"))
       .toEqual({ plain: "This run did not start in time.", detail: null });
     expect(plainError("analysis exceeded 900000ms")).toEqual({ plain: "The run took too long and was stopped.", detail: null });
