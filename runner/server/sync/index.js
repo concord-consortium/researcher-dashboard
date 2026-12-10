@@ -140,8 +140,8 @@ export class Syncer {
   }
 
   // Restores the researcher's prefix, less the files planRestore finds unused, which are
-  // returned for prune(). Used by /run, where an empty prefix is the normal first-session
-  // case rather than an error. `signal` ends it, as a rejection, between files and during one.
+  // returned for prune(). An empty prefix, a researcher's first session, is not an error.
+  // `signal` ends it, as a rejection, between files and during one.
   async pullDown({ signal } = {}) {
     const listing = await abortable(this.backend.list({ signal }), signal, "listing the prefix");
     // Each dataset folder's manifest first: it decides what else in the folder is fetched.

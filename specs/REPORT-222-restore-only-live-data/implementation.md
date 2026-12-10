@@ -257,7 +257,8 @@ Tests (`runner/test/sync.test.js`):
 - `runner/server/runner.js`: `RESTORE_DEADLINE_MS`, the `restoreDeadlineMs` constructor option, `#answeredAt` in place of `#readyAt`, `#restoreFailure`, `run()`'s tail, `#restoreThenWork`, `#failRestore`, and `#plan`'s `blocked`.
 - `runner/server/steps.js`: the `heldClasses` comment, which says `/run` syncs the tree down.
 - `runner/server/sync/backend-dir.js`: the `list()` comment, which says `/run` walks the listing.
-- `runner/test/runner.test.js`: `build()` takes `restoreDeadlineMs`; the S3-mode credentials test waits for the loop before `terminate()`; new tests.
+- `runner/server/sync/index.js`: the `pullDown` comment, which says `/run` uses it.
+- `runner/test/runner.test.js`: `build()` takes `restoreDeadlineMs` and `makeSyncer`; `until()` gives up after 5 s of real time rather than 1000 turns, since the restore's file I/O now runs while a test waits; the S3-mode credentials test waits for the loop before `terminate()`; new tests.
 
 **Estimated diff size**: ~140 lines.
 
@@ -275,7 +276,7 @@ The constructor takes `restoreDeadlineMs = RESTORE_DEADLINE_MS` beside `now` and
   #restoreFailure = null;
 ```
 
-`#readyAt` becomes `#answeredAt`, set when `/run` answers. The pull loop's one reader is the 409 retry: `/work` refuses a VM until the function has recorded its launch, which happens once `RunMicrovm` returns. That is the moment `/run` answers, and no longer the moment the VM becomes ready, which can now be minutes later.
+`#readyAt` becomes `#answeredAt`, set when `/run` answers, and the pull loop's 409 test moves into `#launching(err)`, which `#failRestore` uses too, so a failed VM that reaches `/work` before its launch is recorded retries after `LAUNCH_RETRY_MS` rather than an idle poll. The pull loop's one reader is the 409 retry: `/work` refuses a VM until the function has recorded its launch, which happens once `RunMicrovm` returns. That is the moment `/run` answers, and no longer the moment the VM becomes ready, which can now be minutes later.
 
 `run()`, from the `run.pull_down` line to its `return`, becomes:
 
@@ -329,6 +330,7 @@ A new section before the pull loop's:
     this.#restoreFailure = reason;
     await this.status.writeFromHook("work", { state: STATES.FAILED, error: reason });
     while (this.#current(epoch)) {
+      let wait = this.env.idlePollMs;
       try {
         const request = await this.#adopt(await this.#call("work", { microvm_id: this.microvmId }), epoch);
         if (!request) return;
@@ -336,10 +338,17 @@ A new section before the pull loop's:
         const idle = await this.#call("idle", { microvm_id: this.microvmId });
         if (idle.suspended) return;
       } catch (err) {
-        log.warn("restore.refuse_failed", { status: err.status ?? null, error: err.message });
+        if (this.#launching(err)) wait = LAUNCH_RETRY_MS;
+        log.warn("restore.refuse_failed", { status: err.status ?? null, error: err.message, retry_in_ms: wait });
       }
-      await this.sleep(this.env.idlePollMs);
+      await this.sleep(wait);
     }
+  }
+
+  // /work refuses a VM with a 409 until the function has recorded its launch, which it does
+  // once RunMicrovm returns, as /run answers.
+  #launching(err) {
+    return err.status === 409 && this.now() - this.#answeredAt < LAUNCH_RECORD_WINDOW_MS;
   }
 ```
 
@@ -351,7 +360,7 @@ In `#plan`, `blocked` changes from a boolean to the refusal reason, or `false`:
 
 and its use changes from `await refuse(PROCESSES_SURVIVED_REASON)` to `await refuse(blocked)`. The refusal comes after the grammar and package-key checks and before the scope check, the package fetch and the applies check, so a failed VM fetches no package archive and asks report-server nothing. An entry with no class store is skipped and stays queued, as in the pull loop today; that is REPORT-188's gap, so the failed VM asks again every `idlePollMs` until Lambda's eight hours end it.
 
-Why the hooks need no change: `/suspend`, `/resume` and `/terminate` call `#requireStarted()`, which refuses with 409 until `#ready`, which `#restoreThenWork` sets only after the restore. So no hook flushes a partly restored tree. A refused `/suspend` makes Lambda destroy the VM, which is how the failed VM ends once `/idle` has asked for it to be suspended. A refused `/terminate` during a restore ends the VM as it does before `/run` today, with the runner document still `starting`, for REPORT-223's watchdog to resolve.
+`#startLoop` loses its `afterResume` option, since `/resume` is now its only caller; `#requireStarted()`'s 409 reads "VM has not finished starting", and the `loop` getter's comment covers the restore. Why the hooks need no other change: `/suspend`, `/resume` and `/terminate` call `#requireStarted()`, which refuses with 409 until `#ready`, which `#restoreThenWork` sets only after the restore. So no hook flushes a partly restored tree. A refused `/suspend` makes Lambda destroy the VM, which is how the failed VM ends once `/idle` has asked for it to be suspended. A refused `/terminate` during a restore ends the VM as it does before `/run` today, with the runner document still `starting`, for REPORT-223's watchdog to resolve.
 
 Why real time and not `this.now()`: the tests inject `now` as a clock that jumps (the S3-mode test advances it 60 s per call), and a stalled download is a wall-clock fact. Why 15 minutes: at the measured 80 MB/s, that is about 70 GB, fifty times the largest current data seen, while still failing a stalled restore long before the VM's eight hours. The page then reads "Stopped with an error: The machine could not restore your saved data within 15 minutes.", and each queued run fails with the same text.
 
@@ -362,8 +371,9 @@ Tests (`runner/test/runner.test.js`):
 - A syncer whose `pullDown` waits on a gate: `run()` resolves `{ state: "starting" }`; `suspend()` and `terminate()` reject with a 409 `HookError`; once the gate opens, the state reaches `ready`. (R8, R15)
 - With two queued runs, a backend whose `get` never settles and `restoreDeadlineMs: 30`, and separately a backend whose `get` throws `AccessDenied Bearer abc.def`: after `runner.loop` settles, the state is `failed`; the runner document is `failed` with the error `The machine could not restore your saved data within 0 minutes`, or `... saved data: restoring a: AccessDenied Bearer [redacted]`; both runs are `failed` with the same error; no runner-document write was `ready`; `/idle` was called; and `suspend()` still rejects with 409. (R9, R10, R11, R16)
 - A remote with one dataset holding a superseded file and a backend whose `remove` throws: the state still reaches `ready`. (R7, R17)
-- A remote with two superseded files, a backend whose `remove` never settles and `restoreDeadlineMs: 50`: the state reaches `ready` (wait in real time, not with `until()`, whose setImmediate turns finish before 50 ms), and `restore.pruned` reports `files: 0, failed: 0, left: 2`. Without the signal passed to `prune`, the VM never reaches `ready`. (R7)
+- A remote with two superseded files, a backend whose `remove` never settles and `restoreDeadlineMs: 50`: the state reaches `ready`, and `restore.pruned` reports `files: 0, failed: 0, left: 2`. Without the signal passed to `prune`, the VM never reaches `ready`. (R7)
 - A remote with one superseded file and a working backend: once the state is `ready`, the remote no longer lists it. (R6)
+- A restore held past `LAUNCH_RECORD_WINDOW_MS` of injected time, then a 409 from the first `/work`: the loop waits `idlePollMs`, since the window runs from `/run`'s answer. A failed restore whose first `/work` is a 409 retries after 5 s. A restore whose second download fails uploads and removes nothing. (R8, R10, R11)
 - "in S3 mode /run fetches the broker's credentials before its first S3 call" awaits `runner.loop` before `terminate()`, since the listing it checks now happens after `/run` answers, and `terminate()` before `ready` is refused.
 
 Every other existing `runner.test.js` test passed unchanged against the throwaway build, because they already wait on `runner.loop` or on a state.

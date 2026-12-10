@@ -17,6 +17,10 @@ export const PACKAGE_TIMEOUT_MARGIN_MS = 10 * 60_000;
 export const LAUNCH_RECORD_WINDOW_MS = 60_000;
 export const LAUNCH_RETRY_MS = 5_000;
 export const CLAIM_ATTEMPTS = 3;
+// How long the restore of the researcher's data may take, in real time, before the VM gives
+// up: far past any restore seen, and short of leaving the researcher's runs queued for hours
+// behind a download that has stopped moving.
+export const RESTORE_DEADLINE_MS = 15 * 60_000;
 export const TOKEN_TIMEOUT_MS = 15_000;
 // The report-server revocation in /terminate, and in a /suspend whose flush failed, inside
 // the hook's 60 seconds.
@@ -104,7 +108,7 @@ export class Runner {
   #epoch = 0;
   #loop = null;
   #expiresAt = null;
-  #readyAt = null;
+  #answeredAt = null;
   #ready = false;
   #suspendSeen = false;
   #terminating = false;
@@ -133,11 +137,13 @@ export class Runner {
   // Set when a package's processes outlive every kill, and cleared only by a kill that
   // succeeds: until then no package is claimed, since a survivor shares the next one's uid.
   #processesSurvived = false;
+  // Set when the restore failed: every queued run is refused with it.
+  #restoreFailure = null;
   // The last state the loop wrote, with the drained ready's queue, so an idle poll does not
   // rewrite an unchanged document.
   #lastWritten = null;
 
-  constructor({ env, makeStore, makeSyncer, makePackageBackend, makeStorage = () => null, makeFunctionClient, steps, unzip, startEgress, netGuard = verifySandbox, revokeReportServerToken = revokeOwnToken, askAppliesRoute = askApplies, now = () => Date.now(), sleep = sleepFor, startTimer = everyInterval, processEnv = process.env }) {
+  constructor({ env, makeStore, makeSyncer, makePackageBackend, makeStorage = () => null, makeFunctionClient, steps, unzip, startEgress, netGuard = verifySandbox, revokeReportServerToken = revokeOwnToken, askAppliesRoute = askApplies, now = () => Date.now(), sleep = sleepFor, restoreDeadlineMs = RESTORE_DEADLINE_MS, startTimer = everyInterval, processEnv = process.env }) {
     this.env = env;
     this.processEnv = processEnv;
     // The store, the syncer and the function client are built in /run, not here: the
@@ -158,6 +164,7 @@ export class Runner {
     this.askApplies = askAppliesRoute;
     this.now = now;
     this.sleep = sleep;
+    this.restoreDeadlineMs = restoreDeadlineMs;
     // Separate from `sleep`, which the loop waits on: the heartbeat ticks beside it.
     this.startTimer = startTimer;
     this.payload = null;
@@ -184,13 +191,14 @@ export class Runner {
     return this.#run ? { class_hash: this.#run.classHash, package_key: this.#run.docId } : null;
   }
 
-  // Resolves when the pull loop now running stops: drained and suspended, or stood down.
+  // Resolves when the work now running stops: the restore and the pull loop it starts, or a
+  // resumed pull loop; drained and suspended, or stood down.
   get loop() {
     return this.#loop;
   }
 
   #requireStarted() {
-    if (!this.#ready) throw new HookError(409, "VM has not completed /run");
+    if (!this.#ready) throw new HookError(409, "VM has not finished starting");
   }
 
   // ---- /run ----------------------------------------------------------------------
@@ -261,21 +269,15 @@ export class Runner {
     });
     if (this.storage) await timed("run.storage_credentials", {}, () => this.storage.client());
 
-    await timed("run.pull_down", {}, () => this.syncer.pullDown());
     await timed("run.install_credential", {}, () =>
       this.steps.installCredential({ token: this.payload.report_server_token, portal: this.payload.portal })
     );
 
-    // Started only once the VM can serve, so a tick can never race the pull that is
-    // still writing the tree it would scan.
-    this.syncer.start();
-    this.#vm.to(STATES.READY);
-    this.#ready = true;
-    this.#readyAt = this.now();
-    await this.status.writeFromHook("run", { state: STATES.READY, scopes: await this.#heldScopes() });
-
-    // Started as /run answers, without waiting on the loop: Lambda gives /run 60 seconds.
-    this.#startLoop({ afterResume: false });
+    // The restore runs after /run answers, so it is not held to the hook's 60 seconds; the
+    // VM stays starting, and refuses /suspend and /terminate, until it is done.
+    this.#answeredAt = this.now();
+    const epoch = this.#epoch;
+    this.#loop = this.#restoreThenWork(epoch).catch((err) => log.error("work.loop_failed", { error: err.message }));
     return { state: this.#vm.state };
   }
 
@@ -310,11 +312,64 @@ export class Runner {
     return [...new Set([...held, ...(alsoHolding ? [alsoHolding] : [])])].sort();
   }
 
+  // ---- the restore ---------------------------------------------------------------
+
+  // Restores the researcher's data, then becomes ready and starts the pull loop. A restore
+  // that fails leaves the VM failed: it refuses every queued run with the reason, so /idle
+  // will suspend it, and Lambda then destroys it when /suspend is refused.
+  async #restoreThenWork(epoch) {
+    const restoreBy = AbortSignal.timeout(this.restoreDeadlineMs);
+    let restored;
+    try {
+      restored = await timed("run.pull_down", {}, () => this.syncer.pullDown({ signal: restoreBy }));
+    } catch (err) {
+      const reason = restoreBy.aborted
+        ? `The machine could not restore your saved data within ${Math.round(this.restoreDeadlineMs / 60_000)} minutes`
+        : `The machine could not restore your saved data: ${err.message}`;
+      return this.#failRestore(epoch, redact(reason));
+    }
+    if (!this.#current(epoch)) return;
+    await this.syncer.prune(restored.unused, { signal: restoreBy });
+    // Started only once the VM can serve, so a tick can never race the pull that is
+    // still writing the tree it would scan.
+    this.syncer.start();
+    this.#vm.to(STATES.READY);
+    this.#ready = true;
+    await this.#loopWrite(epoch, { state: STATES.READY, scopes: await this.#heldScopes() });
+    return this.#workLoop(epoch, false);
+  }
+
+  // Nothing is flushed: the tree holds a partial restore that must never overwrite the prefix.
+  async #failRestore(epoch, reason) {
+    log.error("restore.failed", { error: reason });
+    this.#vm.to(STATES.FAILED);
+    this.#restoreFailure = reason;
+    await this.status.writeFromHook("work", { state: STATES.FAILED, error: reason });
+    while (this.#current(epoch)) {
+      let wait = this.env.idlePollMs;
+      try {
+        const request = await this.#adopt(await this.#call("work", { microvm_id: this.microvmId }), epoch);
+        if (!request) return;
+        await this.#plan(request, epoch);
+        const idle = await this.#call("idle", { microvm_id: this.microvmId });
+        if (idle.suspended) return;
+      } catch (err) {
+        if (this.#launching(err)) wait = LAUNCH_RETRY_MS;
+        log.warn("restore.refuse_failed", { status: err.status ?? null, error: err.message, retry_in_ms: wait });
+      }
+      await this.sleep(wait);
+    }
+  }
+
+  #launching(err) {
+    return err.status === 409 && this.now() - this.#answeredAt < LAUNCH_RECORD_WINDOW_MS;
+  }
+
   // ---- the pull loop -------------------------------------------------------------
 
-  #startLoop({ afterResume }) {
+  #startLoop() {
     const epoch = this.#epoch;
-    this.#loop = this.#workLoop(epoch, afterResume).catch((err) => log.error("work.loop_failed", { error: err.message }));
+    this.#loop = this.#workLoop(epoch, true).catch((err) => log.error("work.loop_failed", { error: err.message }));
   }
 
   #current(epoch) {
@@ -391,7 +446,7 @@ export class Runner {
         answer = await this.#call("work", { microvm_id: this.microvmId }, { force });
       } catch (err) {
         if (!this.#current(epoch)) return;
-        const launching = err.status === 409 && this.now() - this.#readyAt < LAUNCH_RECORD_WINDOW_MS;
+        const launching = this.#launching(err);
         log.warn("work.failed", { status: err.status ?? null, error: err.message, retry_in_ms: launching ? LAUNCH_RETRY_MS : this.env.idlePollMs });
         if (launching) await this.sleep(LAUNCH_RETRY_MS);
         else if (await idleTurn()) return;
@@ -514,7 +569,7 @@ export class Runner {
     // Entries this plan wrote `failed`, which are no longer queued.
     const resolved = new Set();
     const skipped = new Set();
-    const blocked = request.packages.length > 0 && this.#processesSurvived && !(await this.#killSurvivors());
+    const blocked = this.#restoreFailure ?? (request.packages.length > 0 && this.#processesSurvived && !(await this.#killSurvivors()) && PROCESSES_SURVIVED_REASON);
     if (!this.#current(epoch)) return null;
     const skip = (entry, error) => {
       const key = `${entry.class_hash}/${entry.identity}/${entry.package_key}`;
@@ -546,7 +601,7 @@ export class Runner {
         continue;
       }
       if (blocked) {
-        await refuse(PROCESSES_SURVIVED_REASON);
+        await refuse(blocked);
         continue;
       }
       const scope = request.scopes[entry.class_hash]?.scope;
@@ -948,7 +1003,7 @@ export class Runner {
     if (this.#vm.state === STATES.SUSPENDED) this.#vm.to(STATES.READY);
     this.#run?.bound?.start();
     this.#wakeClaims();
-    this.#startLoop({ afterResume: true });
+    this.#startLoop();
     return { state: this.#vm.state };
   }
 
