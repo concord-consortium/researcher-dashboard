@@ -21,13 +21,10 @@ Base: `main`. All changes are in `runner/`; nothing in `app/`, `cloudformation/`
 ```js
 import path from "node:path";
 
-// Which of a researcher's stored files a restore fetches, and which it prunes. The prefix
-// keeps every file a sync tick ever uploaded, and cc-data leaves three kinds behind that it
-// never reads again: superseded store versions, temp files, and the segments of downloads
-// that finished. Fetching those would make every VM's start grow with every run rather
-// than with the data in use. Only cc-data dataset folders are judged, each against its own
-// manifest; anything outside one, or in a folder whose manifest cannot be trusted, is
-// fetched as it is.
+// Which stored files a restore fetches and which it prunes: cc-data's superseded store
+// versions, temp files and finished downloads' segments, which a sync tick uploaded and cc-data
+// never reads again, judged per dataset folder against its manifest. Anything else, or a
+// folder whose manifest cannot be trusted, is fetched as it is.
 
 // <portal>/datasets/<name>/ under CC_DATA_ROOT, which package-env.js puts at cc-data/.
 const DATASET_MANIFEST = /^cc-data\/[^/]+\/datasets\/[^/]+\/manifest\.json$/;
@@ -66,8 +63,8 @@ function named(manifest) {
   ].filter((file) => typeof file === "string"));
 }
 
-// Segments of a download the manifest records as complete, and of no download it records
-// as still under way: cc-data marks an entry incomplete before its first segment page.
+// Whether each download key's segments are finished: complete, with no entry still under way
+// (cc-data marks an entry incomplete before its first segment page).
 function finishedSegments(manifest) {
   const state = new Map();
   for (const d of Array.isArray(manifest.downloads) ? manifest.downloads : []) {
@@ -127,8 +124,8 @@ Notes on the rules as coded:
 
 Tests (`runner/test/restore.test.js`), each against one manifest in the shape cc-data `v0.3.0-pre.2` writes:
 
-- The listing of a dataset with its live files (`manifest.json`, `answers.v57.jsonl`, `recent_logs.v9.jsonl`, `members_answers_2502.v57.jsonl`, `report_2415.csv`), superseded store and membership versions, the three temp forms (`answers.v58.jsonl.tmp`, `manifest.json.tmp-1234`, `attachments/ab.bin.tmp-99`), finished segments (`seg_answers_2502.{jsonl,cursor.json}`, `seg_recent_logs_91625.body.json`), unfinished and unmatched segments (`seg_answers_2503.*` with its entry `complete: false`, `seg_answers_9999.jsonl` with no entry, `seg_recent_logs_0.jsonl`, which a `run_id` key would wrongly match), and a `classes/abc/answers.v1.jsonl` outside any dataset folder: `restore` is exactly the live, unfinished, unmatched and outside files; `unused` maps exactly to the expected reason per file. (R2, R3, R4, R12, R13)
-- A run with a complete entry and a later incomplete entry keeps its segment. (R2)
+- The listing of a dataset with its live files (`manifest.json`, `answers.v57.jsonl`, `recent_logs.v9.jsonl`, `members_answers_2502.v57.jsonl`, `report_2415.csv`), superseded store and membership versions, the three temp forms (`answers.v58.jsonl.tmp`, `manifest.json.tmp-1234`, `attachments/ab.bin.tmp-99`), finished segments (`seg_answers_2502.{jsonl,cursor.json}`, `seg_recent_logs_91625.body.json`), unfinished and unmatched segments (`seg_answers_2503.*` with its entry `complete: false`, `seg_answers_9999.jsonl` with no entry, `seg_recent_logs_0.jsonl`, which a `run_id` key would wrongly match), a `.vN.jsonl` and a `seg_*` file in a dataset subfolder (`attachments/`), top-level `.vN.jsonl` files named only by `downloads[].files`, `attachments[].file` and `materialized[].file`, and a `classes/abc/answers.v1.jsonl` outside any dataset folder: `restore` is exactly the live, unfinished, unmatched and outside files; `unused` maps exactly to the expected reason per file. (R2, R3, R4, R12, R13)
+- A run with one complete and one incomplete entry keeps its segment, in either order. (R2)
 - A manifest that names a missing store file, does not parse, has `version: 2`, has no `membership`, or is an array: the folder is refused with a reason, `unused` is empty and every file is restored. (R5, R14)
 - Files outside a dataset folder, including a `.tmp` under `classes/` and `.vN.jsonl` under a non-`datasets` path, are restored. (R1)
 
