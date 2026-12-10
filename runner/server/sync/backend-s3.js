@@ -55,9 +55,10 @@ export class S3Backend {
     await pipeline(res.Body, createWriteStream(destPath), ...(signal ? [{ signal }] : []));
   }
 
-  async remove(relPath) {
+  async remove(relPath, { signal } = {}) {
     await this.#send(
-      new DeleteObjectCommand({ Bucket: this.bucket, Key: this.#key(relPath) })
+      new DeleteObjectCommand({ Bucket: this.bucket, Key: this.#key(relPath) }),
+      { signal }
     );
   }
 

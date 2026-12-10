@@ -340,16 +340,24 @@ export class Runner {
   }
 
   // Nothing is flushed: the tree holds a partial restore that must never overwrite the prefix.
+  // The failure is written again after the first /work answered, since report-service records
+  // the launch, as starting, before that answer and possibly after the first write.
   async #failRestore(epoch, reason) {
     log.error("restore.failed", { error: reason });
     this.#vm.to(STATES.FAILED);
     this.#restoreFailure = reason;
-    await this.status.writeFromHook("work", { state: STATES.FAILED, error: reason });
+    const failed = { state: STATES.FAILED, error: reason };
+    await this.status.writeFromHook("work", failed);
+    let launchRecorded = false;
     while (this.#current(epoch)) {
       let wait = this.env.idlePollMs;
       try {
         const request = await this.#adopt(await this.#call("work", { microvm_id: this.microvmId }), epoch);
         if (!request) return;
+        if (!launchRecorded) {
+          await this.status.writeFromHook("work", failed);
+          launchRecorded = true;
+        }
         await this.#plan(request, epoch);
         const idle = await this.#call("idle", { microvm_id: this.microvmId });
         if (idle.suspended) return;

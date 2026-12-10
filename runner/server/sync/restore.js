@@ -26,11 +26,12 @@ function refusal(manifest, files) {
   if (!isObject(manifest)) return "the manifest is not a JSON object";
   if ((manifest.version ?? 0) > MANIFEST_VERSION) return `the manifest is version ${manifest.version}`;
   if (!isObject(manifest.stores) || !isObject(manifest.membership)) return "the manifest has no stores or membership";
+  if ([...Object.values(manifest.stores), ...Object.values(manifest.membership)].some((entry) => typeof entry?.file !== "string")) {
+    return "a store or membership entry names no file";
+  }
   // A flush uploads in sorted path order, so one cut short can leave manifest.json naming a
-  // store file sorted after it that never reached the prefix.
-  const missing = [...Object.values(manifest.stores), ...Object.values(manifest.membership)]
-    .map((entry) => entry?.file)
-    .filter((file) => typeof file !== "string" || !files.has(file));
+  // file sorted after it that never reached the prefix.
+  const missing = [...named(manifest)].filter((file) => !files.has(file));
   return missing.length ? `the manifest names ${missing.length} file(s) the prefix does not hold` : null;
 }
 
@@ -60,9 +61,10 @@ function finishedSegments(manifest) {
 }
 
 function unusedReason(rel, keep, finished) {
+  if (keep.has(rel)) return null;
   const base = path.posix.basename(rel);
   if (base.endsWith(".tmp") || base.includes(".tmp-")) return "temp";
-  if (!rel.includes("/") && /\.v\d+\.jsonl$/.test(rel) && !keep.has(rel)) return "superseded";
+  if (!rel.includes("/") && /\.v\d+\.jsonl$/.test(rel)) return "superseded";
   const segment = rel.match(/^segments\/seg_(.+_\d+)\.[^/]+$/);
   if (segment && finished.get(segment[1]) === true) return "finished segment";
   return null;

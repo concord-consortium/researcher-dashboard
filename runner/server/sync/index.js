@@ -185,7 +185,7 @@ export class Syncer {
     for (const obj of unused) {
       if (signal?.aborted) break;
       try {
-        await abortable(this.backend.remove(obj.path), signal, `removing ${obj.path}`);
+        await abortable(this.backend.remove(obj.path, { signal }), signal, `removing ${obj.path}`);
         files += 1;
         bytes += obj.size;
       } catch (err) {

@@ -3131,6 +3131,19 @@ for (const [name, backend, restoreDeadlineMs, error] of [
   });
 }
 
+test("a launch record that lands after a restore's failure is written failed again by the first /work", async () => {
+  const backend = { ...oneFile, get: async () => { throw new Error("AccessDenied"); } };
+  const built = build({ makeSyncer: ({ root }) => new Syncer({ root, backend }) });
+  built.fn.queue({ identity: "users/1/one" });
+  built.fn.state.workErrors.push(Object.assign(new Error("not the recorded VM"), { status: 409 }));
+  beforeEachSleep(built, (n) => { if (n === 1) built.docs.set(runnerPath(PORTAL, USER), { ...runnerDoc(built.docs), state: "starting" }); });
+  await built.runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
+  await built.runner.loop;
+  assert.equal(runnerDoc(built.docs).state, "failed");
+  assert.equal(runnerDoc(built.docs).error, "The machine could not restore your saved data: restoring a: AccessDenied.");
+  assert.equal(result(built.docs, "users/1/one").status, "failed");
+});
+
 test("a prune whose removals fail still lets the VM become ready", async () => {
   await seedSuperseded(1);
   const { runner } = build({ makeSyncer: removing(async () => { throw new Error("AccessDenied"); }) });

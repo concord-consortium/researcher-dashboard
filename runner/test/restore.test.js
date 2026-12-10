@@ -14,12 +14,12 @@ const manifest = (over = {}) => ({
     { type: "recent_logs", run_id: 0, class_id: 91625, complete: true },
     { type: "report", run_id: 2415, complete: true, files: ["report_2415.csv", "extra_download.v1.jsonl"] }
   ],
-  attachments: [{ file: "extra_attachment.v1.jsonl" }],
+  attachments: [{ file: "extra_attachment.v1.jsonl" }, { file: "attachments/ab_notes.tmp-2.png" }],
   materialized: { answers: { file: "extra_view.v1.jsonl" } },
   ...over
 });
 const live = ["manifest.json", "answers.v57.jsonl", "recent_logs.v9.jsonl", "members_answers_2502.v57.jsonl", "report_2415.csv",
-  "extra_download.v1.jsonl", "extra_attachment.v1.jsonl", "extra_view.v1.jsonl"];
+  "extra_download.v1.jsonl", "extra_attachment.v1.jsonl", "extra_view.v1.jsonl", "attachments/ab_notes.tmp-2.png"];
 const leftovers = {
   "answers.v56.jsonl": "superseded",
   "recent_logs.v8.jsonl": "superseded",
@@ -54,6 +54,10 @@ for (const order of [[true, false], [false, true]]) {
 for (const [why, value, listing] of [
   ["names a missing store file", manifest(), live.filter((r) => r !== "recent_logs.v9.jsonl")],
   ["names a missing membership file", manifest(), live.filter((r) => r !== "members_answers_2502.v57.jsonl")],
+  ["names a missing download file", manifest(), live.filter((r) => r !== "report_2415.csv")],
+  ["names a missing attachment", manifest(), live.filter((r) => r !== "extra_attachment.v1.jsonl")],
+  ["names a missing materialized file", manifest(), live.filter((r) => r !== "extra_view.v1.jsonl")],
+  ["has a store entry with no file", manifest({ stores: { answers: {} } }), live],
   ["does not parse", new SyntaxError("Unexpected token"), live],
   ["is a newer version", manifest({ version: 2 }), live],
   ["has no membership", manifest({ membership: undefined }), live],

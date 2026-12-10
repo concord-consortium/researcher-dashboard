@@ -292,11 +292,13 @@ test("prune keeps going past removals that fail, and reports the first one once"
 
 test("a removal the signal cuts off is left for the next restore, not counted as failed", async () => {
   const controller = new AbortController();
-  const backend = { remove: () => { setImmediate(() => controller.abort()); return new Promise(() => {}); } };
+  const signals = [];
+  const backend = { remove: (rel, options) => { signals.push(options?.signal); setImmediate(() => controller.abort()); return new Promise(() => {}); } };
   const s = new Syncer({ backend, root: local });
   const lines = await captureLog(async () => {
     assert.deepEqual(await s.prune([{ path: "a", size: 1 }, { path: "b", size: 1 }], { signal: controller.signal }), { files: 0, bytes: 0, failed: 0, left: 2 });
   });
+  assert.deepEqual(signals, [controller.signal], "the removal is handed the signal, so the request itself is cancelled");
   assert.equal(lines.find((l) => l.event === "restore.pruned").level, "info");
 });
 
@@ -427,14 +429,16 @@ test("S3Backend hands the restore's signal to the SDK and to the body it streams
   const { PassThrough } = await import("node:stream");
   const send = async (command, opts) => {
     options.push(opts);
+    if (command.constructor.name === "DeleteObjectCommand") return {};
     return command.constructor.name === "GetObjectCommand" ? { Body: new PassThrough().end("abc") } : { Contents: [] };
   };
   const backend = new S3Backend({ bucket: "b", prefix: "researchers/439", client: async () => ({ send }) });
   const signal = new AbortController().signal;
   await backend.list({ signal });
   await backend.get("a.txt", path.join(work, "a.txt"), { signal });
+  await backend.remove("a.txt", { signal });
   await backend.list();
-  assert.deepEqual(options, [{ abortSignal: signal }, { abortSignal: signal }, undefined]);
+  assert.deepEqual(options, [{ abortSignal: signal }, { abortSignal: signal }, { abortSignal: signal }, undefined]);
 
   const aborting = new AbortController();
   const body = new PassThrough();
