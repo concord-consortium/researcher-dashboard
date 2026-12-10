@@ -3106,8 +3106,9 @@ test("/run answers starting before the restore, and suspend and terminate are re
 
 const oneFile = { list: async () => [{ path: "a", size: 1 }] };
 for (const [name, backend, restoreDeadlineMs, error] of [
-  ["runs past its deadline", { ...oneFile, get: () => new Promise(() => {}) }, 30, "The machine could not restore your saved data within 0 minutes"],
-  ["fails a download", { ...oneFile, get: async () => { throw new Error("AccessDenied Bearer abc.def"); } }, undefined, "The machine could not restore your saved data: restoring a: AccessDenied Bearer [redacted]"]
+  ["runs past its deadline", { ...oneFile, get: () => new Promise(() => {}) }, 30, "The machine could not restore your saved data within 0 minutes."],
+  ["fails a download", { ...oneFile, get: async () => { throw new Error("AccessDenied Bearer abc.def"); } }, undefined, "The machine could not restore your saved data: restoring a: AccessDenied Bearer [redacted]."],
+  ["fails with a sentence", { ...oneFile, get: async () => { throw new Error("The bucket is gone."); } }, undefined, "The machine could not restore your saved data: restoring a: The bucket is gone."]
 ]) {
   test(`a restore that ${name} fails the VM and every queued run, and asks to be suspended`, async () => {
     const built = build({ restoreDeadlineMs, makeSyncer: ({ root }) => new Syncer({ root, backend }) });

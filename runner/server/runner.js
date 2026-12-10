@@ -321,10 +321,12 @@ export class Runner {
     try {
       restored = await timed("run.pull_down", {}, () => this.syncer.pullDown({ signal: restoreBy }));
     } catch (err) {
-      const reason = restoreBy.aborted
-        ? `The machine could not restore your saved data within ${Math.round(this.restoreDeadlineMs / 60_000)} minutes`
-        : `The machine could not restore your saved data: ${err.message}`;
-      return this.#failRestore(epoch, redact(reason));
+      if (restoreBy.aborted) {
+        return this.#failRestore(epoch, `The machine could not restore your saved data within ${Math.round(this.restoreDeadlineMs / 60_000)} minutes.`);
+      }
+      // Punctuated after redaction, whose token patterns would take a trailing period with them.
+      const detail = redact(err.message);
+      return this.#failRestore(epoch, `The machine could not restore your saved data: ${detail}${/[.!?]$/.test(detail) ? "" : "."}`);
     }
     if (!this.#current(epoch)) return;
     await this.syncer.prune(restored.unused, { signal: restoreBy });
