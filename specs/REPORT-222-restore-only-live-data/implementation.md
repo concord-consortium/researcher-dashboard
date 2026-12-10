@@ -225,7 +225,7 @@ function abortable(promise, signal, doing) {
       } catch (err) {
         if (signal?.aborted) break;
         failed += 1;
-        // One reason, not one line per file: a refused delete is refused for every file.
+        // One event, not one line per file: only the first failure's reason is kept.
         error ??= err.message;
       }
     }
@@ -263,9 +263,7 @@ Tests (`runner/test/sync.test.js`):
 **Estimated diff size**: ~140 lines.
 
 ```js
-// How long the restore of the researcher's data may take, in real time, before the VM gives
-// up: far past any restore seen, and short of leaving the researcher's runs queued for hours
-// behind a download that has stopped moving.
+// The restore's real-time limit: far past any restore seen, far short of the VM's eight hours.
 export const RESTORE_DEADLINE_MS = 15 * 60_000;
 ```
 
@@ -358,7 +356,7 @@ In `#plan`, `blocked` changes from a boolean to the refusal reason, or `false`:
 
 and its use changes from `await refuse(PROCESSES_SURVIVED_REASON)` to `await refuse(blocked)`. The refusal comes after the grammar and package-key checks and before the scope check, the package fetch and the applies check, so a failed VM fetches no package archive and asks report-server nothing. An entry with no class store is skipped and stays queued, as in the pull loop today; that is REPORT-188's gap, so the failed VM asks again every `idlePollMs` until Lambda's eight hours end it.
 
-`#startLoop` loses its `afterResume` option, since `/resume` is now its only caller; `#requireStarted()`'s 409 reads "VM has not finished starting", and the `loop` getter's comment covers the restore. Why the hooks need no other change: `/suspend`, `/resume` and `/terminate` call `#requireStarted()`, which refuses with 409 until `#ready`, which `#restoreThenWork` sets only after the restore. So no hook flushes a partly restored tree. A refused `/suspend` makes Lambda destroy the VM, which is how the failed VM ends once `/idle` has asked for it to be suspended. A refused `/terminate` during a restore ends the VM as it does before `/run` today, with the runner document still `starting`, for REPORT-223's watchdog to resolve.
+`#startLoop` loses its `afterResume` option, since `/resume` is now its only caller; `#requireStarted()`'s 409 reads "VM is not ready", and the `loop` getter's comment covers the restore. Why the hooks need no other change: `/suspend`, `/resume` and `/terminate` call `#requireStarted()`, which refuses with 409 until `#ready`, which `#restoreThenWork` sets only after the restore. So no hook flushes a partly restored tree. A refused `/suspend` makes Lambda destroy the VM, which is how the failed VM ends once `/idle` has asked for it to be suspended. A refused `/terminate` during a restore ends the VM as it does before `/run` today, with the runner document still `starting`, for REPORT-223's watchdog to resolve.
 
 Why real time and not `this.now()`: the tests inject `now` as a clock that jumps (the S3-mode test advances it 60 s per call), and a stalled download is a wall-clock fact. Why 15 minutes: at the measured 80 MB/s, that is about 70 GB, fifty times the largest current data seen, while still failing a stalled restore long before the VM's eight hours. The page then reads "Stopped with an error: The machine could not restore your saved data within 15 minutes.", and each queued run fails with the same text.
 

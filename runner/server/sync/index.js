@@ -191,7 +191,7 @@ export class Syncer {
       } catch (err) {
         if (signal?.aborted) break;
         failed += 1;
-        // One reason, not one line per file: a refused delete is refused for every file.
+        // One event, not one line per file: only the first failure's reason is kept.
         error ??= err.message;
       }
     }

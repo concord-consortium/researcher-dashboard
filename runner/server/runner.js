@@ -17,9 +17,7 @@ export const PACKAGE_TIMEOUT_MARGIN_MS = 10 * 60_000;
 export const LAUNCH_RECORD_WINDOW_MS = 60_000;
 export const LAUNCH_RETRY_MS = 5_000;
 export const CLAIM_ATTEMPTS = 3;
-// How long the restore of the researcher's data may take, in real time, before the VM gives
-// up: far past any restore seen, and short of leaving the researcher's runs queued for hours
-// behind a download that has stopped moving.
+// The restore's real-time limit: far past any restore seen, far short of the VM's eight hours.
 export const RESTORE_DEADLINE_MS = 15 * 60_000;
 export const TOKEN_TIMEOUT_MS = 15_000;
 // The report-server revocation in /terminate, and in a /suspend whose flush failed, inside
@@ -198,7 +196,7 @@ export class Runner {
   }
 
   #requireStarted() {
-    if (!this.#ready) throw new HookError(409, "VM has not finished starting");
+    if (!this.#ready) throw new HookError(409, "VM is not ready");
   }
 
   // ---- /run ----------------------------------------------------------------------

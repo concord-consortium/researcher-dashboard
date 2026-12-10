@@ -53,6 +53,7 @@ for (const order of [[true, false], [false, true]]) {
 
 for (const [why, value, listing] of [
   ["names a missing store file", manifest(), live.filter((r) => r !== "recent_logs.v9.jsonl")],
+  ["names a missing membership file", manifest(), live.filter((r) => r !== "members_answers_2502.v57.jsonl")],
   ["does not parse", new SyntaxError("Unexpected token"), live],
   ["is a newer version", manifest({ version: 2 }), live],
   ["has no membership", manifest({ membership: undefined }), live],
