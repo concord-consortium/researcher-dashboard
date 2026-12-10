@@ -210,7 +210,130 @@ test("pullDown restores the tree and does not re-upload what it just pulled", as
 
 test("pullDown on an empty prefix is the normal first session, not an error", async () => {
   const s = syncer();
-  assert.deepEqual(await s.pullDown(), { files: 0 });
+  assert.deepEqual(await s.pullDown(), { files: 0, bytes: 0, unused: [] });
+});
+
+const DATASET = "cc-data/learn.concord.org/datasets/d";
+
+async function putRemote(rel, body = "x") {
+  const abs = path.join(remote, rel);
+  await mkdir(path.dirname(abs), { recursive: true });
+  await writeFile(abs, body);
+}
+
+async function seedDataset() {
+  await putRemote(`${DATASET}/manifest.json`, JSON.stringify({
+    version: 1,
+    stores: { answers: { file: "answers.v2.jsonl" } },
+    membership: {},
+    downloads: [{ type: "answers", run_id: 7, complete: true }, { type: "answers", run_id: 8, complete: false }]
+  }));
+  await putRemote(`${DATASET}/answers.v2.jsonl`);
+  await putRemote(`${DATASET}/answers.v1.jsonl`, "old");
+  await putRemote(`${DATASET}/answers.v3.jsonl.tmp`);
+  await putRemote(`${DATASET}/segments/seg_answers_7.jsonl`);
+  await putRemote(`${DATASET}/segments/seg_answers_8.jsonl`);
+}
+
+const live = [`${DATASET}/answers.v2.jsonl`, `${DATASET}/manifest.json`, `${DATASET}/segments/seg_answers_8.jsonl`];
+
+test("pullDown restores only the files the manifest still uses, and prune removes the rest from the backend", async () => {
+  await seedDataset();
+  const fresh = path.join(work, "fresh");
+  const s = new Syncer({ backend: new DirBackend(remote), root: fresh });
+  const pulled = await s.pullDown();
+
+  assert.deepEqual([...(await scanTree(fresh)).keys()].sort(), live);
+  assert.deepEqual(await s.prune(pulled.unused), { files: 3, bytes: 5, failed: 0, left: 0 });
+  assert.deepEqual((await new DirBackend(remote).list()).map((o) => o.path).sort(), live);
+  assert.equal((await s.flush()).files, 0, "a just-pulled tree must be already in sync");
+});
+
+test("pullDown logs what it will restore and what it found unused, and each dataset it restores whole", async () => {
+  await seedDataset();
+  await putRemote("cc-data/learn.concord.org/datasets/broken/manifest.json", "{not json");
+  await putRemote("cc-data/learn.concord.org/datasets/broken/answers.v1.jsonl");
+  const s = new Syncer({ backend: new DirBackend(remote), root: path.join(work, "fresh") });
+  const lines = await captureLog(() => s.pullDown());
+
+  const stored = (await new DirBackend(remote).list()).reduce((sum, o) => sum + o.size, 0);
+  const planned = lines.find((l) => l.event === "restore.planned");
+  assert.deepEqual(
+    { files: planned.files, bytes: planned.bytes, unused_files: planned.unused_files, unused_bytes: planned.unused_bytes },
+    { files: 5, bytes: stored - 5, unused_files: 3, unused_bytes: 5 }
+  );
+  const refused = lines.filter((l) => l.event === "restore.refused");
+  assert.equal(refused.length, 1);
+  assert.equal(refused[0].dataset, "cc-data/learn.concord.org/datasets/broken");
+  assert.match(refused[0].reason, /not valid JSON/);
+});
+
+test("an aborted pullDown rejects with what it was restoring, even partway through a file", async () => {
+  const hang = { list: async () => [{ path: "a.bin", size: 1 }], get: () => new Promise(() => {}) };
+  const s = new Syncer({ backend: hang, root: path.join(work, "fresh") });
+  await assert.rejects(s.pullDown({ signal: AbortSignal.timeout(20) }), /^Error: restoring a\.bin: /);
+});
+
+test("prune keeps going past removals that fail, and reports the first one once", async () => {
+  const removed = [];
+  const refusals = { b: "AccessDenied", c: "SlowDown" };
+  const backend = { remove: async (rel) => { if (refusals[rel]) throw new Error(refusals[rel]); removed.push(rel); } };
+  const s = new Syncer({ backend, root: local });
+  const unused = [{ path: "a", size: 1 }, { path: "b", size: 2 }, { path: "c", size: 4 }, { path: "d", size: 8 }];
+  const lines = await captureLog(async () => {
+    assert.deepEqual(await s.prune(unused), { files: 2, bytes: 9, failed: 2, left: 0 });
+  });
+  assert.deepEqual(removed, ["a", "d"]);
+  const pruned = lines.filter((l) => l.event === "restore.pruned");
+  assert.equal(pruned.length, 1);
+  assert.equal(pruned[0].level, "warn");
+  assert.equal(pruned[0].error, "removing b: AccessDenied");
+});
+
+test("a removal the signal cuts off is left for the next restore, not counted as failed", async () => {
+  const controller = new AbortController();
+  const backend = { remove: () => { setImmediate(() => controller.abort()); return new Promise(() => {}); } };
+  const s = new Syncer({ backend, root: local });
+  const lines = await captureLog(async () => {
+    assert.deepEqual(await s.prune([{ path: "a", size: 1 }, { path: "b", size: 1 }], { signal: controller.signal }), { files: 0, bytes: 0, failed: 0, left: 2 });
+  });
+  assert.equal(lines.find((l) => l.event === "restore.pruned").level, "info");
+});
+
+// A backend asked with a signal that has already ended rejects at once, as the S3 SDK does;
+// the deadline can pass while a manifest is read, between two of its calls.
+test("a deadline that passes between two downloads rejects pullDown without an unhandled rejection", async () => {
+  const controller = new AbortController();
+  const listing = ["cc-data/p/datasets/a/manifest.json", "cc-data/p/datasets/b/manifest.json"].map((p) => ({ path: p, size: 2 }));
+  const backend = {
+    list: async () => listing,
+    get: async (rel, dest, { signal }) => {
+      if (signal.aborted) throw new Error("Request aborted");
+      await mkdir(path.dirname(dest), { recursive: true });
+      await writeFile(dest, "{}");
+      setImmediate(() => controller.abort());
+    }
+  };
+  const unhandled = [];
+  const onUnhandled = (err) => unhandled.push(err);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const s = new Syncer({ backend, root: path.join(work, "fresh") });
+    await assert.rejects(s.pullDown({ signal: controller.signal }), /^Error: restoring cc-data\/p\/datasets\/b\/manifest\.json: /);
+    await new Promise((r) => setImmediate(r));
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+  assert.deepEqual(unhandled, []);
+});
+
+test("prune stops when its signal has ended, leaving the rest for the next restore", async () => {
+  const removed = [];
+  const s = new Syncer({ backend: { remove: async (rel) => { removed.push(rel); } }, root: local });
+  const controller = new AbortController();
+  controller.abort();
+  assert.deepEqual(await s.prune([{ path: "a", size: 1 }, { path: "b", size: 1 }], { signal: controller.signal }), { files: 0, bytes: 0, failed: 0, left: 2 });
+  assert.deepEqual(removed, []);
 });
 
 // A log-based metric counts sync.failed, so a failed tick is logged under it too.
@@ -297,6 +420,32 @@ test("an empty file is uploaded as an empty body, even if it grows meanwhile", a
   } } });
   await s.flush();
   assert.deepEqual(sent, [{ size: 0, length: 0 }]);
+});
+
+test("S3Backend hands the restore's signal to the SDK and to the body it streams", async () => {
+  const options = [];
+  const { PassThrough } = await import("node:stream");
+  const send = async (command, opts) => {
+    options.push(opts);
+    return command.constructor.name === "GetObjectCommand" ? { Body: new PassThrough().end("abc") } : { Contents: [] };
+  };
+  const backend = new S3Backend({ bucket: "b", prefix: "researchers/439", client: async () => ({ send }) });
+  const signal = new AbortController().signal;
+  await backend.list({ signal });
+  await backend.get("a.txt", path.join(work, "a.txt"), { signal });
+  await backend.list();
+  assert.deepEqual(options, [{ abortSignal: signal }, { abortSignal: signal }, undefined]);
+
+  const aborting = new AbortController();
+  const body = new PassThrough();
+  const streaming = new S3Backend({ bucket: "b", prefix: "p", client: async () => ({ send: async () => ({ Body: body }) }) });
+  const getting = streaming.get("b.txt", path.join(work, "b.txt"), { signal: aborting.signal });
+  body.write("partial");
+  const dest = path.join(work, "b.txt");
+  while (!(fs.existsSync(dest) && fs.readFileSync(dest, "utf8") === "partial")) await new Promise((r) => setImmediate(r));
+  aborting.abort();
+  const stillStreaming = new Promise((_, reject) => setTimeout(() => reject(new Error("get kept streaming after its signal ended")), 1000).unref());
+  await assert.rejects(Promise.race([getting, stillStreaming]), { name: "AbortError" });
 });
 
 test("S3Backend states the size the syncer gives as the upload's length", async () => {

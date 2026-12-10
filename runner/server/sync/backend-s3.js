@@ -29,8 +29,8 @@ export class S3Backend {
     return `${this.prefix}${relPath}`;
   }
 
-  async #send(command) {
-    return (await this.client()).send(command);
+  async #send(command, { signal } = {}) {
+    return (await this.client()).send(command, signal ? { abortSignal: signal } : undefined);
   }
 
   // `body` reads exactly `size` bytes of the file the syncer opened and checked, and the
@@ -46,12 +46,13 @@ export class S3Backend {
     );
   }
 
-  async get(relPath, destPath) {
+  async get(relPath, destPath, { signal } = {}) {
     const res = await this.#send(
-      new GetObjectCommand({ Bucket: this.bucket, Key: this.#key(relPath) })
+      new GetObjectCommand({ Bucket: this.bucket, Key: this.#key(relPath) }),
+      { signal }
     );
     await mkdir(path.dirname(destPath), { recursive: true });
-    await pipeline(res.Body, createWriteStream(destPath));
+    await pipeline(res.Body, createWriteStream(destPath), ...(signal ? [{ signal }] : []));
   }
 
   async remove(relPath) {
@@ -60,7 +61,7 @@ export class S3Backend {
     );
   }
 
-  async list() {
+  async list({ signal } = {}) {
     const out = [];
     let token;
     do {
@@ -69,7 +70,8 @@ export class S3Backend {
           Bucket: this.bucket,
           Prefix: this.prefix,
           ContinuationToken: token
-        })
+        }),
+        { signal }
       );
       for (const obj of res.Contents ?? []) {
         out.push({ path: obj.Key.slice(this.prefix.length), size: obj.Size });

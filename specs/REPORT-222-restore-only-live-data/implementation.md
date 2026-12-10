@@ -159,7 +159,10 @@ function abortable(promise, signal, doing) {
   if (!signal) return promise.catch(failed);
   return new Promise((resolve, reject) => {
     const onAbort = () => reject(new Error(`${doing}: ${signal.reason?.message ?? "aborted"}`));
-    if (signal.aborted) return onAbort();
+    if (signal.aborted) {
+      promise.catch(() => {});
+      return onAbort();
+    }
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then(resolve, (err) => reject(new Error(`${doing}: ${err.message}`)))
       .finally(() => signal.removeEventListener("abort", onAbort));
@@ -220,9 +223,10 @@ function abortable(promise, signal, doing) {
         files += 1;
         bytes += obj.size;
       } catch (err) {
+        if (signal?.aborted) break;
         failed += 1;
         // One reason, not one line per file: a refused delete is refused for every file.
-        error ??= `${obj.path}: ${err.message}`;
+        error ??= err.message;
       }
     }
     const result = { files, bytes, failed, left: unused.length - files - failed };
@@ -237,7 +241,9 @@ Tests (`runner/test/sync.test.js`):
 
 - A remote prefix with a dataset (`manifest.json` naming `answers.v2.jsonl`; `answers.v1.jsonl`, `answers.v3.jsonl.tmp`, `seg_answers_7.jsonl` of a complete download, `seg_answers_8.jsonl` of an incomplete one): `pullDown()` leaves exactly the manifest, `answers.v2.jsonl` and `seg_answers_8.jsonl` on disk; `prune(pulled.unused)` answers `{files: 3, bytes: 5, failed: 0, left: 0}`; the remote then lists exactly those three; and the next `flush()` uploads nothing. (R6, R12, R13)
 - A backend whose `get` never settles: `pullDown({signal: AbortSignal.timeout(20)})` rejects with `restoring a.bin:`. (R9)
-- `prune` with a backend whose `remove` throws for one file answers `failed: 1`, logs `restore.pruned` as a warning carrying that file's error, and removes the rest; with a signal already aborted it removes nothing and answers `left` equal to the count. (R7)
+- `prune` with a backend whose `remove` throws for two files answers `failed: 2`, logs one `restore.pruned` warning carrying the first failure's error, and removes the rest; with a signal already aborted it removes nothing and answers `left` equal to the count; a removal the signal cuts off counts as `left`, not `failed`. (R7)
+- A deadline that passes between two manifest downloads (the backend rejects at once on an ended signal, as the S3 SDK does) rejects `pullDown` naming the second manifest, with no unhandled rejection: `abortable` handles the backend's promise even when the signal ended before the call. (R9)
+- `S3Backend` passes `{ abortSignal }` to `send` for `list` and `get` only when given a signal, and an abort during a streaming body rejects `get` with an `AbortError`. (R9)
 - `restore.planned` and `restore.refused` are logged with the counts and reason (`captureLog`).
 - "pullDown on an empty prefix is the normal first session" expects `{ files: 0, bytes: 0, unused: [] }`.
 
@@ -356,7 +362,7 @@ Tests (`runner/test/runner.test.js`):
 - A syncer whose `pullDown` waits on a gate: `run()` resolves `{ state: "starting" }`; `suspend()` and `terminate()` reject with a 409 `HookError`; once the gate opens, the state reaches `ready`. (R8, R15)
 - With two queued runs, a backend whose `get` never settles and `restoreDeadlineMs: 30`, and separately a backend whose `get` throws `AccessDenied Bearer abc.def`: after `runner.loop` settles, the state is `failed`; the runner document is `failed` with the error `The machine could not restore your saved data within 0 minutes`, or `... saved data: restoring a: AccessDenied Bearer [redacted]`; both runs are `failed` with the same error; no runner-document write was `ready`; `/idle` was called; and `suspend()` still rejects with 409. (R9, R10, R11, R16)
 - A remote with one dataset holding a superseded file and a backend whose `remove` throws: the state still reaches `ready`. (R7, R17)
-- A remote with two superseded files, a backend whose `remove` never settles and `restoreDeadlineMs: 50`: the state reaches `ready` (wait in real time, not with `until()`, whose setImmediate turns finish before 50 ms), and `restore.pruned` reports `files: 0, failed: 1, left: 1`. Without the signal passed to `prune`, the VM never reaches `ready`. (R7)
+- A remote with two superseded files, a backend whose `remove` never settles and `restoreDeadlineMs: 50`: the state reaches `ready` (wait in real time, not with `until()`, whose setImmediate turns finish before 50 ms), and `restore.pruned` reports `files: 0, failed: 0, left: 2`. Without the signal passed to `prune`, the VM never reaches `ready`. (R7)
 - A remote with one superseded file and a working backend: once the state is `ready`, the remote no longer lists it. (R6)
 - "in S3 mode /run fetches the broker's credentials before its first S3 call" awaits `runner.loop` before `terminate()`, since the listing it checks now happens after `/run` answers, and `terminate()` before `ready` is refused.
 
@@ -421,7 +427,7 @@ Yes. report-service's `/idle` suspends when no result is still `queued` (`withSt
 ### Self-review round 1 (Doug)
 
 #### RESOLVED: A stalled delete could keep the VM from ever becoming ready
-`prune()` ran before the VM was ready with no bound, and the runner's `S3Client` (`storage.js`) sets no request timeout, so one `DeleteObject` that never answered would leave the VM `starting` with its runs queued until its eight hours end. `prune()` now takes the restore's signal and races each removal; `#restoreThenWork` passes `restoreBy`. Checked in a throwaway build: with a `remove` that never settles and a 50 ms deadline, the VM reaches `ready` and `restore.pruned` reports `left: 1`; with the signal removed, the same test never reaches `ready`.
+`prune()` ran before the VM was ready with no bound, and the runner's `S3Client` (`storage.js`) sets no request timeout, so one `DeleteObject` that never answered would leave the VM `starting` with its runs queued until its eight hours end. `prune()` now takes the restore's signal and races each removal; `#restoreThenWork` passes `restoreBy`. Checked in a throwaway build: with a `remove` that never settles and a 50 ms deadline, the VM reaches `ready` and `restore.pruned` reports `failed: 0, left: 2`; with the signal removed, the same test never reaches `ready`.
 
 #### RESOLVED: A VM suspended and then destroyed is replaced on the next run
 After `#failRestore`'s `/idle`, Lambda destroys the VM when it refuses `/suspend`. report-service's `ensure-vm.ts` reads the VM's real state from Lambda before choosing to resume, hold or launch, so the next run launches a new VM rather than waiting on one recorded as suspended. Nothing to change.
