@@ -3144,6 +3144,23 @@ test("a launch record that lands after a restore's failure is written failed aga
   assert.equal(result(built.docs, "users/1/one").status, "failed");
 });
 
+test("a failed restore's runner-document write that fails is tried again at the next /work", async () => {
+  const backend = { ...oneFile, get: async () => { throw new Error("AccessDenied"); } };
+  let refusals = 2;
+  const built = build({
+    makeSyncer: ({ root }) => new Syncer({ root, backend }),
+    wrapStore: refusingMerges((p, fields) => p.includes("/runners/") && fields.state === "failed" && refusals-- > 0, "UNAVAILABLE")
+  });
+  built.fn.state.idle.push({ suspended: false });
+  const lines = await captureLog(async () => {
+    await built.runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
+    await built.runner.loop;
+  });
+  assert.equal(lines.filter((l) => l.event === "status.write_failed").length, 2);
+  assert.equal(runnerDoc(built.docs).state, "failed");
+  assert.equal(runnerDoc(built.docs).error, "The machine could not restore your saved data: restoring a: AccessDenied.");
+});
+
 test("a prune whose removals fail still lets the VM become ready", async () => {
   await seedSuperseded(1);
   const { runner } = build({ makeSyncer: removing(async () => { throw new Error("AccessDenied"); }) });
