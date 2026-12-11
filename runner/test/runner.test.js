@@ -6,7 +6,7 @@ import path from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 import { PACKAGE_MAX_DURATION_DEFAULT, disableDefaultCredentialChain, loadEnv } from "../server/config.js";
 import { PackageProcessesSurvived, makeSteps } from "../server/steps.js";
-import { FREEZE_TIMEOUT_MS, HEARTBEAT_SECONDS, HookError, LOST_RUN_REASON, PROCESSES_SURVIVED_REASON, PACKAGE_END_TIMEOUT_MS, PACKAGE_TIMEOUT_MARGIN_MS, REVOKE_TIMEOUT_MS, Runner, TOKEN_TIMEOUT_MS } from "../server/runner.js";
+import { CLAIM_ATTEMPTS, FREEZE_TIMEOUT_MS, HEARTBEAT_SECONDS, HookError, LOST_RUN_REASON, PROCESSES_SURVIVED_REASON, PACKAGE_END_TIMEOUT_MS, PACKAGE_TIMEOUT_MARGIN_MS, REVOKE_TIMEOUT_MS, Runner, TOKEN_TIMEOUT_MS } from "../server/runner.js";
 import { buildRunner } from "../server/index.js";
 import { PackageFetchFailed, packageDocId, packageKey } from "../server/package-fetch.js";
 import { MemoryStore, SERVER_TIME, STATUS_WRITE_TIMEOUT_MS, classPath, resultPath, runnerPath, scopePath } from "../server/status.js";
@@ -3159,6 +3159,25 @@ test("a failed restore's runner-document write that fails is tried again at the 
   assert.equal(lines.filter((l) => l.event === "status.write_failed").length, 2);
   assert.equal(runnerDoc(built.docs).state, "failed");
   assert.equal(runnerDoc(built.docs).error, "The machine could not restore your saved data: restoring a: AccessDenied.");
+});
+
+test("a failed restore's refusal that fails CLAIM_ATTEMPTS times is tried again until it lands", async () => {
+  const backend = { ...oneFile, get: async () => { throw new Error("AccessDenied"); } };
+  let refusals = CLAIM_ATTEMPTS;
+  const built = build({
+    makeSyncer: ({ root }) => new Syncer({ root, backend }),
+    wrapStore: refusingMerges((p, fields) => p.includes("/results/") && fields.status === "failed" && refusals-- > 0, "UNAVAILABLE")
+  });
+  built.fn.queue({ identity: "users/1/one" });
+  // Ends the loop well past the polls the refusal needs, should it never land.
+  beforeEachSleep(built, (n) => { if (n === CLAIM_ATTEMPTS * 3) built.fn.state.idle.push({ success: true, suspended: true }); });
+  await captureLog(async () => {
+    await built.runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
+    await built.runner.loop;
+  });
+  assert.equal(refusals, -1, "every refused write was tried, then one more");
+  assert.equal(result(built.docs, "users/1/one").status, "failed");
+  assert.equal(result(built.docs, "users/1/one").error, "The machine could not restore your saved data: restoring a: AccessDenied.");
 });
 
 test("a prune whose removals fail still lets the VM become ready", async () => {

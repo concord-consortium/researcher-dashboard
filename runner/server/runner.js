@@ -568,8 +568,10 @@ export class Runner {
 
   // Refuses, written failed and never running, every package the answer holds that cannot
   // run; an entry with no class store, no usable result id, or CLAIM_ATTEMPTS failed
-  // attempts cannot be written and stays queued. Returns {next, queue}, or null once the
-  // epoch has passed.
+  // attempts cannot be written and stays queued. After a failed restore the limit does not
+  // apply: that VM can run nothing, and an entry left queued would keep it awake until its cap,
+  // so the refusal is tried at every poll. Returns {next, queue}, or null once the epoch has
+  // passed.
   async #plan(request, epoch) {
     const candidates = [];
     // Entries this plan wrote `failed`, which are no longer queued.
@@ -590,7 +592,7 @@ export class Runner {
         skip(entry, "no class store for this class");
         continue;
       }
-      if ((this.#claimFailures.get(this.#claimKey(entry)) ?? 0) >= CLAIM_ATTEMPTS) continue;
+      if (!this.#restoreFailure && (this.#claimFailures.get(this.#claimKey(entry)) ?? 0) >= CLAIM_ATTEMPTS) continue;
       const docs = this.#docs(entry.class_hash, store);
       const pkg = { identity: entry.identity, version: entry.version, checksum: entry.checksum };
       const refuse = (error) => this.#refuse({ entry, docs, pkg, error, resolved, epoch });
