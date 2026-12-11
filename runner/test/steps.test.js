@@ -60,7 +60,7 @@ test("installCredential installs the report-service token and nothing else", asy
 // ---- runPackage ----------------------------------------------------------------
 
 const runArgs = (dir, outputDir, over = {}) => ({
-  manifest: { name: "x", version: "1.0.0", entrypoint: "run.py", dir }, paths: { outputDir, home: path.join(dir, "home") }, env: {}, uid: 1000, ...over
+  manifest: { name: "x", version: "1.0.0", entrypoint: "run.py", dir }, paths: { outputDir, home: path.join(dir, "home"), tmp: path.join(dir, "home", "tmp") }, env: {}, uid: 1000, ...over
 });
 
 async function withPackageDir(fn) {
@@ -109,6 +109,31 @@ test("runPackage fails when the package wrote no display.md, and ignores a displ
     );
   });
 });
+
+// A spill left by a killed package would sit in HOME until the next run.
+for (const outcome of ["finishes", "fails"]) {
+  test(`runPackage removes the package's temp folders once its processes are stopped, when it ${outcome}`, async () => {
+    await withPackageDir(async (dir, outputDir) => {
+      const { paths } = runArgs(dir, outputDir);
+      const spills = [path.join(paths.tmp, "cc-data-duckdb-1", "spill"), path.join(paths.home, ".tmp", "spill")];
+      const run = async () => {
+        for (const file of spills) {
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, "rows");
+        }
+        if (outcome === "fails") throw new Error("killed at its bound");
+        fs.writeFileSync(path.join(outputDir, "display.md"), "# ok");
+        return { stdout: "", stderr: "" };
+      };
+      const { exec } = processExec({ run });
+      const result = makeSteps().runPackage(runArgs(dir, outputDir, { exec }));
+      if (outcome === "fails") await assert.rejects(result, /killed at its bound/);
+      else await result;
+      for (const file of spills) assert.ok(!fs.existsSync(path.dirname(file)), `${path.dirname(file)} is removed`);
+      assert.ok(fs.existsSync(paths.home), "HOME itself stays, with the package's credential");
+    });
+  });
+}
 
 // Answers the package's run, then the kills and checks that follow it, from `left`: what
 // pgrep finds after each kill, an exit code 1 meaning nothing.
