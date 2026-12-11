@@ -29,10 +29,12 @@ const leftovers = {
   "attachments/ab.bin.tmp-99": "temp",
   "segments/seg_answers_2502.jsonl": "finished segment",
   "segments/seg_answers_2502.cursor.json": "finished segment",
+  "segments/seg_recent_logs_91625.jsonl": "finished segment",
   "segments/seg_recent_logs_91625.body.json": "finished segment"
 };
 const keptToo = ["segments/seg_answers_2503.jsonl", "segments/seg_answers_2503.cursor.json", "segments/seg_answers_9999.jsonl", "segments/seg_recent_logs_0.jsonl",
-  "attachments/a.v2.jsonl", "attachments/seg_answers_2502.jsonl"];
+  "attachments/a.v2.jsonl", "attachments/seg_answers_2502.jsonl",
+  "answers.v58.jsonl", "recent_logs.v10.jsonl", "members_answers_2502.v58.jsonl", "members_answers_2600.v3.jsonl"];
 
 test("planRestore restores the manifest's files and unfinished segments, and finds the leftovers unused", () => {
   const listing = [...live, ...Object.keys(leftovers), ...keptToo].map((rel) => at(rel)).concat({ path: "classes/abc/answers.v1.jsonl", size: 1 });
@@ -50,6 +52,13 @@ for (const order of [[true, false], [false, true]]) {
     assert.deepEqual(plan.unused, []);
   });
 }
+
+test("a re-pulled class's recent-logs segment with its cursor is restored and kept while its entry stays complete", () => {
+  const segment = ["segments/seg_recent_logs_91625.jsonl", "segments/seg_recent_logs_91625.cursor.json"];
+  const plan = planRestore([...live, ...segment].map((r) => at(r)), new Map([[DS, manifest()]]));
+  assert.deepEqual(plan.unused, []);
+  assert.deepEqual(plan.restore.map((o) => o.path).filter((p) => p.includes("/segments/")), segment.map((r) => `${DS}/${r}`));
+});
 
 for (const [why, value, listing] of [
   ["names a missing store file", manifest(), live.filter((r) => r !== "recent_logs.v9.jsonl")],
