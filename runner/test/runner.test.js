@@ -3173,8 +3173,15 @@ test("a prune whose removals fail still lets the VM become ready", async () => {
 });
 
 test("a prune whose removal never answers ends at the restore's deadline, and the VM becomes ready", async () => {
-  await seedSuperseded(2);
-  const { runner } = build({ restoreDeadlineMs: 50, makeSyncer: removing(() => new Promise(() => {})) });
+  const unused = [1, 2].map((v) => ({ path: `${DATASET}/answers.v${v}.jsonl`, size: 1 }));
+  const { runner } = build({
+    restoreDeadlineMs: 50,
+    makeSyncer: (options) => {
+      const syncer = removing(() => new Promise(() => {}))(options);
+      syncer.pullDown = async () => ({ files: 0, bytes: 0, unused });
+      return syncer;
+    }
+  });
   const lines = await captureLog(async () => {
     await runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
     await until(() => runner.state === "ready", "ready");
