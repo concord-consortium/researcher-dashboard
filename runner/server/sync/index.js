@@ -169,6 +169,8 @@ export class Syncer {
       if (fetched.has(obj.path)) continue;
       await abortable(this.backend.get(obj.path, path.join(this.root, obj.path), { signal }), signal, `restoring ${obj.path}`);
     }
+    // A deadline that passes after the last download is not a failure: only local reads are
+    // left, and refusing the runs then would throw away a complete restore.
     // Everything just pulled matches the remote by construction, so seed the
     // record from disk rather than re-uploading all of it on the first flush.
     this.#uploaded = await scanTree(this.root);
