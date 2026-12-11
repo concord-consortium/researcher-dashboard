@@ -150,7 +150,9 @@ export function makeSteps({ login = ccDataLogin } = {}) {
         throw new PackageProcessesSurvived(`the package's processes could not be stopped (${err.message}), after ${failure ? `the package failed: ${failure.message}` : "the package finished"}`);
       }
       // A killed package never removes its own temp files, and they hold student data.
-      // `.tmp` is where DuckDB spills when cc-data names no folder of its own.
+      // `.tmp` is where DuckDB spills when cc-data names no folder of its own. The rest of
+      // HOME waits for this package's next run. A failed kill above skips this, since a
+      // surviving process could write them again, and the runner claims nothing until it is gone.
       for (const dir of [paths.tmp, path.join(paths.home, ".tmp")]) {
         try {
           fs.rmSync(dir, { recursive: true, force: true });
