@@ -179,6 +179,13 @@ export class Syncer {
 
   // Removes unused files from the backend, one at a time until `signal` ends it. Never
   // throws: a file not removed is left for the next restore to find again.
+  // One request per file is enough because a prune runs at every start, so it only meets what
+  // built up since the last one, usually a handful of files. It runs before the VM is ready,
+  // so thousands of files would hold every queued run for their deletes, up to the restore's
+  // deadline. If that happens, batch them with S3's DeleteObjects (up to 1,000 keys a request,
+  // authorized by the s3:DeleteObject the session already holds) behind a backend method that
+  // reports per-key failures. Do not move the prune after ready: a sync tick could by then
+  // have uploaded a new segment or temp file under a name the plan marked unused.
   async prune(unused, { signal } = {}) {
     let files = 0;
     let bytes = 0;
