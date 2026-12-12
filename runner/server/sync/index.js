@@ -1,11 +1,32 @@
 import { once } from "node:events";
 import fs, { createReadStream } from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { log, timed } from "../log.js";
+import { datasetFolders, planRestore } from "./restore.js";
 import { openForSync, pendingFiles, scanTree } from "./scan.js";
 
 export { DirBackend } from "./backend-dir.js";
 export { S3Backend } from "./backend-s3.js";
+
+const total = (objects) => objects.reduce((sum, obj) => sum + obj.size, 0);
+
+// `promise`, rejected as soon as `signal` aborts, with what was under way, so a backend that
+// cannot itself be stopped cannot hold the restore past its deadline.
+function abortable(promise, signal, doing) {
+  const failed = (err) => { throw new Error(`${doing}: ${err.message}`); };
+  if (!signal) return promise.catch(failed);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new Error(`${doing}: ${signal.reason?.message ?? "aborted"}`));
+    if (signal.aborted) {
+      promise.catch(() => {});
+      return onAbort();
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(resolve, (err) => reject(new Error(`${doing}: ${err.message}`)))
+      .finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
 
 // Lifecycle hooks are capped at 60 seconds by Lambda, so a hook can never contain
 // a full sync of a researcher's prefix. Instead the syncer pushes continuously and
@@ -118,19 +139,74 @@ export class Syncer {
     }
   }
 
-  // Pulls the researcher's prefix down. Used by /run, where an empty prefix is the
-  // normal first-session case rather than an error.
-  async pullDown() {
-    const objects = await this.backend.list();
-    for (const obj of objects) {
-      const dest = path.join(this.root, obj.path);
-      await this.backend.get(obj.path, dest);
+  // Restores the researcher's prefix, less the files planRestore finds unused, which are
+  // returned for prune(). An empty prefix, a researcher's first session, is not an error.
+  // `signal` ends it, as a rejection, between files and during one.
+  async pullDown({ signal } = {}) {
+    const listing = await abortable(this.backend.list({ signal }), signal, "listing the prefix");
+    // Each dataset folder's manifest first: it decides what else in the folder is fetched.
+    const manifests = new Map();
+    for (const folder of datasetFolders(listing)) {
+      const rel = `${folder}/manifest.json`;
+      const dest = path.join(this.root, rel);
+      await abortable(this.backend.get(rel, dest, { signal }), signal, `restoring ${rel}`);
+      try {
+        manifests.set(folder, JSON.parse(await readFile(dest, "utf8")));
+      } catch (err) {
+        manifests.set(folder, err);
+      }
     }
+    const plan = planRestore(listing, manifests);
+    for (const { folder, reason } of plan.refused) log.warn("restore.refused", { dataset: folder, reason });
+    log.info("restore.planned", {
+      files: plan.restore.length,
+      bytes: total(plan.restore),
+      unused_files: plan.unused.length,
+      unused_bytes: total(plan.unused)
+    });
+    const fetched = new Set([...manifests.keys()].map((folder) => `${folder}/manifest.json`));
+    for (const obj of plan.restore) {
+      if (fetched.has(obj.path)) continue;
+      await abortable(this.backend.get(obj.path, path.join(this.root, obj.path), { signal }), signal, `restoring ${obj.path}`);
+    }
+    // A deadline that passes after the last download is not a failure: only local reads are
+    // left, and refusing the runs then would throw away a complete restore.
     // Everything just pulled matches the remote by construction, so seed the
     // record from disk rather than re-uploading all of it on the first flush.
-    const scanned = await scanTree(this.root);
-    this.#uploaded = scanned;
-    return { files: objects.length };
+    this.#uploaded = await scanTree(this.root);
+    return { files: plan.restore.length, bytes: total(plan.restore), unused: plan.unused };
+  }
+
+  // Removes unused files from the backend, one at a time until `signal` ends it. Never
+  // throws: a file not removed is left for the next restore to find again.
+  // One request per file is enough because a prune runs at every start, so it only meets what
+  // built up since the last one, usually a handful of files. It runs before the VM is ready,
+  // so thousands of files would hold every queued run for their deletes, up to the restore's
+  // deadline. If that happens, batch them with S3's DeleteObjects (up to 1,000 keys a request,
+  // authorized by the s3:DeleteObject the session already holds) behind a backend method that
+  // reports per-key failures. Do not move the prune after ready: a sync tick could by then
+  // have uploaded a new segment or temp file under a name the plan marked unused.
+  async prune(unused, { signal } = {}) {
+    let files = 0;
+    let bytes = 0;
+    let failed = 0;
+    let error = null;
+    for (const obj of unused) {
+      if (signal?.aborted) break;
+      try {
+        await abortable(this.backend.remove(obj.path, { signal }), signal, `removing ${obj.path}`);
+        files += 1;
+        bytes += obj.size;
+      } catch (err) {
+        if (signal?.aborted) break;
+        failed += 1;
+        // One event, not one line per file: only the first failure's reason is kept.
+        error ??= err.message;
+      }
+    }
+    const result = { files, bytes, failed, left: unused.length - files - failed };
+    (failed ? log.warn : log.info)("restore.pruned", { ...result, error });
+    return result;
   }
 
   start() {

@@ -103,7 +103,7 @@ test("/run-package and /refresh-token exist nowhere", async () => {
 test("a hook before /run is refused with 409 rather than 500", async () => {
   const res = await post(`${HOOK}/suspend`);
   assert.equal(res.status, 409);
-  assert.match((await res.json()).error, /has not completed \/run/);
+  assert.match((await res.json()).error, /VM is not ready/);
 });
 
 test("a /run whose body is not JSON is a 400, not an unhandled crash", async () => {

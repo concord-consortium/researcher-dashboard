@@ -33,8 +33,7 @@ export class DirBackend {
     await rm(this.#abs(relPath), { force: true });
   }
 
-  // Relative paths of everything stored, which /run walks to pull the researcher's
-  // prefix down.
+  // Relative paths of everything stored, which the restore walks.
   async list() {
     const out = [];
     const walk = async (dir) => {

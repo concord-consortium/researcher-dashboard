@@ -6,7 +6,7 @@ import path from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 import { PACKAGE_MAX_DURATION_DEFAULT, disableDefaultCredentialChain, loadEnv } from "../server/config.js";
 import { PackageProcessesSurvived, makeSteps } from "../server/steps.js";
-import { FREEZE_TIMEOUT_MS, HEARTBEAT_SECONDS, HookError, LOST_RUN_REASON, PROCESSES_SURVIVED_REASON, PACKAGE_END_TIMEOUT_MS, PACKAGE_TIMEOUT_MARGIN_MS, REVOKE_TIMEOUT_MS, Runner, TOKEN_TIMEOUT_MS } from "../server/runner.js";
+import { CLAIM_ATTEMPTS, FREEZE_TIMEOUT_MS, HEARTBEAT_SECONDS, HookError, LOST_RUN_REASON, PROCESSES_SURVIVED_REASON, PACKAGE_END_TIMEOUT_MS, PACKAGE_TIMEOUT_MARGIN_MS, REVOKE_TIMEOUT_MS, Runner, TOKEN_TIMEOUT_MS } from "../server/runner.js";
 import { buildRunner } from "../server/index.js";
 import { PackageFetchFailed, packageDocId, packageKey } from "../server/package-fetch.js";
 import { MemoryStore, SERVER_TIME, STATUS_WRITE_TIMEOUT_MS, classPath, resultPath, runnerPath, scopePath } from "../server/status.js";
@@ -139,7 +139,7 @@ function steps(record, overrides = {}) {
 
 // A runner wired to in-memory stores, a directory for S3 and the fake function. The clock
 // is advanced by `sleep`, so the idle period passes without waiting.
-function build({ stepOverrides = {}, envOverrides = {}, makeStore, wrapStore = (store) => store, makePackageBackend, revoke, applies, clock = { t: Date.parse("2026-09-26T12:00:00Z") } } = {}) {
+function build({ stepOverrides = {}, envOverrides = {}, makeStore, wrapStore = (store) => store, makeSyncer, makePackageBackend, revoke, applies, restoreDeadlineMs, clock = { t: Date.parse("2026-09-26T12:00:00Z") } } = {}) {
   const docs = new Map();
   const fn = fakeFunction(docs);
   const record = { resolved: [], prepared: [], stores: [], manifests: {}, sleeps: [], revoked: [], applies: [], timers: [], signals: [] };
@@ -158,7 +158,7 @@ function build({ stepOverrides = {}, envOverrides = {}, makeStore, wrapStore = (
       return wrapStore(store);
     }),
     makeFunctionClient: fn.makeFunctionClient,
-    makeSyncer: ({ root }) => new Syncer({ backend: new DirBackend(path.join(work, "remote")), root }),
+    makeSyncer: makeSyncer ?? (({ root }) => new Syncer({ backend: new DirBackend(path.join(work, "remote")), root })),
     makePackageBackend: makePackageBackend ?? (() => ({ async get() {} })),
     unzip: async () => {},
     netGuard: async () => ({ uid: 1000 }),
@@ -168,6 +168,7 @@ function build({ stepOverrides = {}, envOverrides = {}, makeStore, wrapStore = (
     steps: steps(record, stepOverrides),
     now: () => clock.t,
     sleep: async (ms) => { record.sleeps.push(ms); clock.t += ms; await new Promise((r) => setImmediate(r)); },
+    ...(restoreDeadlineMs ? { restoreDeadlineMs } : {}),
     // The heartbeat's timer, fired by hand with tick().
     startTimer: (ms, fn) => {
       const timer = { ms, fn, cancelled: false };
@@ -219,9 +220,11 @@ const refusingMerges = (when, message = "PERMISSION_DENIED") => (store) => {
 
 const runnerDoc = (docs) => docs.get(runnerPath(PORTAL, USER));
 const settle = async (n = 5) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
-// Waits for `ready()`, failing rather than hanging the file when it never comes.
+// Waits for `ready()`, failing rather than hanging the file when it never comes. The limit is
+// real time: a restore reads and writes real files after /run answers.
 async function until(ready, what) {
-  for (let i = 0; i < 1000; i++) {
+  const giveUpAt = Date.now() + 5000;
+  while (Date.now() < giveUpAt) {
     if (ready()) return;
     await settle(1);
   }
@@ -263,7 +266,7 @@ async function started(opts) {
 
 // ---- /run ----------------------------------------------------------------------
 
-test("/run reaches ready on the runners/ document, with server time and the portal", async () => {
+test("a started VM reaches ready on the runners/ document, with server time and the portal", async () => {
   const { runner, docs, record } = await started();
   await runner.loop;
 
@@ -1295,9 +1298,9 @@ test("a drained VM asks for work through its idle period, flushes, then asks to 
 });
 
 // The function's launch record writes starting after RunMicrovm returns, unordered against
-// /run. /work refuses the VM until that record exists, and the first answer it takes
-// writes ready again.
-test("a launch record that lands after /run's ready is corrected by the first /work", async () => {
+// the restore's ready. /work refuses the VM until that record exists, and the first answer
+// it takes writes ready again.
+test("a launch record that lands after the restore's ready is corrected by the first /work", async () => {
   const built = build();
   built.fn.state.workErrors.push(Object.assign(new Error("not the recorded VM"), { status: 409 }));
   beforeEachSleep(built, (n) => { if (n === 1) built.docs.set(runnerPath(PORTAL, USER), { ...runnerDoc(built.docs), state: "starting" }); });
@@ -1382,7 +1385,7 @@ test("a drained VM writes ready once, not on every poll", async () => {
   await built.runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
   await built.runner.loop;
   const readies = writesTo(built.record, runnerPath(PORTAL, USER)).filter((w) => w.state === "ready");
-  assert.equal(readies.length, 2, "one at /run, one when the first answer is empty");
+  assert.equal(readies.length, 2, "one when the restore is done, one when the first answer is empty");
 });
 
 test("work requested while idle is taken at the next poll", async () => {
@@ -2968,6 +2971,7 @@ test("in S3 mode /run fetches the broker's credentials before its first S3 call"
   });
   const lines = await captureLog(async () => {
     await runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
+    await runner.loop;
   });
   await runner.terminate();
   const first = events.indexOf("ListObjectsV2Command");
@@ -3057,4 +3061,209 @@ test("each failure the runner reports is logged under its stable event name", as
     assert.ok(events.has(name), `${name} is logged`);
   }
   assert.ok(lines.some((l) => l.event === "report_server.refused" && l.call === "revoke"), "the revocation names its call");
+});
+
+// ---- the restore, which runs after /run answers --------------------------------
+
+const DATASET = "cc-data/learn.concord.org/datasets/d";
+const remoteDir = () => new DirBackend(path.join(work, "remote"));
+
+// A dataset whose store is answers.v3.jsonl, beside `superseded` older versions.
+async function seedSuperseded(superseded) {
+  const remote = remoteDir();
+  const put = (rel, body) => remote.put(`${DATASET}/${rel}`, { body: Buffer.from(body), size: Buffer.byteLength(body) });
+  await put("manifest.json", JSON.stringify({ version: 1, stores: { answers: { file: "answers.v3.jsonl" } }, membership: {} }));
+  await put("answers.v3.jsonl", "live");
+  for (let v = 1; v <= superseded; v++) await put(`answers.v${v}.jsonl`, "old");
+}
+
+// The remote's backend, with `remove` replaced.
+const removing = (remove) => ({ root }) => {
+  const remote = remoteDir();
+  return new Syncer({ root, backend: { list: (o) => remote.list(o), get: (...a) => remote.get(...a), put: (...a) => remote.put(...a), remove } });
+};
+
+const isConflict = (err) => err instanceof HookError && err.status === 409;
+
+test("/run answers starting before the restore, and suspend and terminate are refused until it is done", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { runner } = build({
+    makeSyncer: ({ root }) => {
+      const syncer = new Syncer({ backend: remoteDir(), root });
+      const pullDown = syncer.pullDown.bind(syncer);
+      syncer.pullDown = async (options) => { await gate; return pullDown(options); };
+      return syncer;
+    }
+  });
+  assert.deepEqual(await runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD }), { state: "starting" });
+  await assert.rejects(() => runner.suspend(), isConflict);
+  await assert.rejects(() => runner.terminate(), isConflict);
+  assert.equal(runner.state, "starting");
+  release();
+  await until(() => runner.state === "ready", "ready");
+});
+
+const oneFile = { list: async () => [{ path: "a", size: 1 }] };
+for (const [name, backend, restoreDeadlineMs, error] of [
+  ["runs past its deadline", { ...oneFile, get: () => new Promise(() => {}) }, 30, "The machine could not restore your saved data within 0 minutes."],
+  ["fails a download", { ...oneFile, get: async () => { throw new Error("AccessDenied Bearer abc.def"); } }, undefined, "The machine could not restore your saved data: restoring a: AccessDenied Bearer [redacted]."],
+  ["fails with a sentence", { ...oneFile, get: async () => { throw new Error("The bucket is gone."); } }, undefined, "The machine could not restore your saved data: restoring a: The bucket is gone."]
+]) {
+  test(`a restore that ${name} fails the VM and every queued run, and asks to be suspended`, async () => {
+    const built = build({ restoreDeadlineMs, makeSyncer: ({ root }) => new Syncer({ root, backend }) });
+    built.fn.queue({ identity: "users/1/one" });
+    built.fn.queue({ identity: "users/1/two" });
+    await built.runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
+    await built.runner.loop;
+    assert.equal(built.runner.state, "failed");
+    assert.equal(runnerDoc(built.docs).state, "failed");
+    assert.equal(runnerDoc(built.docs).error, error);
+    for (const id of ["users/1/one", "users/1/two"]) {
+      assert.equal(result(built.docs, id).status, "failed");
+      assert.equal(result(built.docs, id).error, error);
+    }
+    assert.ok(built.fn.routes().includes("idle"), "asks /idle");
+    assert.deepEqual(built.record.resolved, [], "no package is fetched");
+    assert.deepEqual(built.record.applies, [], "report-server is not asked");
+    assert.ok(!writesTo(built.record, runnerPath(PORTAL, USER)).some((w) => w.state === "ready"), "never ready");
+    await assert.rejects(() => built.runner.suspend(), isConflict);
+  });
+}
+
+test("a launch record that lands after a restore's failure is written failed again by the first /work", async () => {
+  const backend = { ...oneFile, get: async () => { throw new Error("AccessDenied"); } };
+  const built = build({ makeSyncer: ({ root }) => new Syncer({ root, backend }) });
+  built.fn.queue({ identity: "users/1/one" });
+  built.fn.state.workErrors.push(Object.assign(new Error("not the recorded VM"), { status: 409 }));
+  beforeEachSleep(built, (n) => { if (n === 1) built.docs.set(runnerPath(PORTAL, USER), { ...runnerDoc(built.docs), state: "starting" }); });
+  await built.runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
+  await built.runner.loop;
+  assert.equal(runnerDoc(built.docs).state, "failed");
+  assert.equal(runnerDoc(built.docs).error, "The machine could not restore your saved data: restoring a: AccessDenied.");
+  assert.equal(result(built.docs, "users/1/one").status, "failed");
+});
+
+test("a failed restore's runner-document write that fails is tried again at the next /work", async () => {
+  const backend = { ...oneFile, get: async () => { throw new Error("AccessDenied"); } };
+  let refusals = 2;
+  const built = build({
+    makeSyncer: ({ root }) => new Syncer({ root, backend }),
+    wrapStore: refusingMerges((p, fields) => p.includes("/runners/") && fields.state === "failed" && refusals-- > 0, "UNAVAILABLE")
+  });
+  built.fn.state.idle.push({ suspended: false });
+  const lines = await captureLog(async () => {
+    await built.runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
+    await built.runner.loop;
+  });
+  assert.equal(lines.filter((l) => l.event === "status.write_failed").length, 2);
+  assert.equal(runnerDoc(built.docs).state, "failed");
+  assert.equal(runnerDoc(built.docs).error, "The machine could not restore your saved data: restoring a: AccessDenied.");
+});
+
+test("a failed restore's refusal that fails CLAIM_ATTEMPTS times is tried again until it lands", async () => {
+  const backend = { ...oneFile, get: async () => { throw new Error("AccessDenied"); } };
+  let refusals = CLAIM_ATTEMPTS;
+  const built = build({
+    makeSyncer: ({ root }) => new Syncer({ root, backend }),
+    wrapStore: refusingMerges((p, fields) => p.includes("/results/") && fields.status === "failed" && refusals-- > 0, "UNAVAILABLE")
+  });
+  built.fn.queue({ identity: "users/1/one" });
+  // Ends the loop well past the polls the refusal needs, should it never land.
+  beforeEachSleep(built, (n) => { if (n === CLAIM_ATTEMPTS * 3) built.fn.state.idle.push({ success: true, suspended: true }); });
+  await captureLog(async () => {
+    await built.runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
+    await built.runner.loop;
+  });
+  assert.equal(refusals, -1, "every refused write was tried, then one more");
+  assert.equal(result(built.docs, "users/1/one").status, "failed");
+  assert.equal(result(built.docs, "users/1/one").error, "The machine could not restore your saved data: restoring a: AccessDenied.");
+});
+
+test("a prune whose removals fail still lets the VM become ready", async () => {
+  await seedSuperseded(1);
+  const { runner } = build({ makeSyncer: removing(async () => { throw new Error("AccessDenied"); }) });
+  const lines = await captureLog(async () => {
+    await runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
+    await until(() => runner.state === "ready", "ready");
+  });
+  const pruned = lines.find((l) => l.event === "restore.pruned");
+  assert.deepEqual([pruned.level, pruned.failed, pruned.error], ["warn", 1, `removing ${DATASET}/answers.v1.jsonl: AccessDenied`]);
+});
+
+test("a prune whose removal never answers ends at the restore's deadline, and the VM becomes ready", async () => {
+  const unused = [1, 2].map((v) => ({ path: `${DATASET}/answers.v${v}.jsonl`, size: 1 }));
+  const { runner } = build({
+    restoreDeadlineMs: 50,
+    makeSyncer: (options) => {
+      const syncer = removing(() => new Promise(() => {}))(options);
+      syncer.pullDown = async () => ({ files: 0, bytes: 0, unused });
+      return syncer;
+    }
+  });
+  const lines = await captureLog(async () => {
+    await runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
+    await until(() => runner.state === "ready", "ready");
+  });
+  const pruned = lines.find((l) => l.event === "restore.pruned");
+  assert.deepEqual([pruned.files, pruned.failed, pruned.left], [0, 0, 2]);
+});
+
+test("the restore prunes the files it found unused from the remote", async () => {
+  await seedSuperseded(1);
+  const { runner } = build();
+  await runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
+  await until(() => runner.state === "ready", "ready");
+  assert.deepEqual((await remoteDir().list()).map((o) => o.path).sort(), [`${DATASET}/answers.v3.jsonl`, `${DATASET}/manifest.json`]);
+});
+
+test("the launch window runs from /run's answer, not from the end of a long restore", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const clock = { t: Date.parse("2026-09-26T12:00:00Z") };
+  const built = build({
+    clock,
+    makeSyncer: ({ root }) => {
+      const syncer = new Syncer({ backend: remoteDir(), root });
+      const pullDown = syncer.pullDown.bind(syncer);
+      syncer.pullDown = async (options) => { await gate; return pullDown(options); };
+      return syncer;
+    }
+  });
+  built.fn.state.workErrors.push(Object.assign(new Error("not the recorded VM"), { status: 409 }));
+  await built.runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
+  clock.t += 120_000;
+  release();
+  await built.runner.loop;
+  assert.equal(built.record.sleeps[0], built.env.idlePollMs);
+});
+
+test("a failed VM retries a /work refused before its launch is recorded after five seconds", async () => {
+  const built = build({ makeSyncer: ({ root }) => new Syncer({ root, backend: { ...oneFile, get: async () => { throw new Error("AccessDenied"); } } }) });
+  built.fn.state.workErrors.push(Object.assign(new Error("not the recorded VM"), { status: 409 }));
+  built.fn.queue({ identity: "users/1/one" });
+  await built.runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
+  await built.runner.loop;
+  assert.equal(built.record.sleeps[0], 5000);
+  assert.equal(result(built.docs, "users/1/one").status, "failed");
+});
+
+test("a restore that fails partway uploads and removes nothing", async () => {
+  const sent = [];
+  const backend = {
+    list: async () => [{ path: "a", size: 1 }, { path: "b", size: 1 }],
+    get: async (rel, dest) => {
+      if (rel === "b") throw new Error("AccessDenied");
+      mkdirSync(path.dirname(dest), { recursive: true });
+      writeFileSync(dest, "a");
+    },
+    put: async (rel) => { sent.push(`put ${rel}`); },
+    remove: async (rel) => { sent.push(`remove ${rel}`); }
+  };
+  const built = build({ makeSyncer: ({ root }) => new Syncer({ root, backend }) });
+  await built.runner.run({ microvmId: "mvm-1", runHookPayload: PAYLOAD });
+  await built.runner.loop;
+  assert.equal(built.runner.state, "failed");
+  assert.equal(readFileSync(path.join(built.env.dataRoot, "a"), "utf8"), "a", "the first file was restored");
+  assert.deepEqual(sent, []);
 });
