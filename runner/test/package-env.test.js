@@ -99,6 +99,17 @@ test("HOME and the output directory start empty on every run, the corpus does no
   assert.ok(fs.existsSync(path.join(second.paths.dataDir, "corpus")), "the pulled corpus survives");
 });
 
+// DuckDB spills student data under TMPDIR, so it must not be the VM's shared /tmp.
+test("TMPDIR is an empty folder inside HOME on every run", async () => {
+  const first = await prepare();
+  assert.equal(first.env.TMPDIR, first.paths.tmp);
+  assert.equal(path.dirname(first.env.TMPDIR), first.env.HOME);
+  fs.writeFileSync(path.join(first.paths.tmp, "spill"), "rows");
+
+  const second = await prepare();
+  assert.deepEqual(fs.readdirSync(second.paths.tmp), [], "it exists and is empty");
+});
+
 // scope.json, from the scope block /work returned.
 test("scope.json carries exactly its fields, in order, and names the package's dataset and output", async () => {
   const chowned = [];

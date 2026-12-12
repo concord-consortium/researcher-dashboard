@@ -33,8 +33,11 @@ export function datasetName(catalogId) {
 // `docId` is the package key, the identity with `/` as `__`: two packages with the same
 // name from different origins get separate homes, inputs and outputs.
 export function packagePaths({ workRoot, dataRoot, classHash, docId }) {
+  const home = path.join(workRoot, "home", docId);
   return {
-    home: path.join(workRoot, "home", docId),
+    home,
+    // TMPDIR, emptied with HOME: every run shares the VM's /tmp, all as one uid.
+    tmp: path.join(home, "tmp"),
     inputDir: path.join(workRoot, "in", docId),
     outputDir: path.join(workRoot, "out", docId),
     // Shared across packages and across runs: the pulled corpus is the expensive thing
@@ -66,6 +69,7 @@ export function scopeFile({ scope, dataset, outputDir }) {
 export function packageEnvironment({ paths, portalHost, dataset, proxyUrl, reportServerUrl, bucket, storagePrefix }) {
   return {
     HOME: paths.home,
+    TMPDIR: paths.tmp,
     PATH: "/usr/local/bin:/usr/bin:/bin",
     // The namespace has no default route, so the proxy is the only way out and the
     // package has to be told where it is. Without these the package is simply offline
@@ -134,7 +138,7 @@ export async function preparePackage({ workRoot, dataRoot, classHash, docId, sco
   for (const dir of [paths.home, paths.outputDir, paths.inputDir]) fs.rmSync(dir, { recursive: true, force: true });
   // The cc-data root is not rebuilt: it holds the pulled corpus, which is the thing
   // worth keeping across runs and across suspends.
-  for (const dir of [paths.home, paths.inputDir, paths.outputDir, paths.dataDir, paths.ccDataRoot]) {
+  for (const dir of [paths.home, paths.tmp, paths.inputDir, paths.outputDir, paths.dataDir, paths.ccDataRoot]) {
     fs.mkdirSync(dir, { recursive: true });
   }
 
